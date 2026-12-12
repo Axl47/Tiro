@@ -892,6 +892,8 @@ Labs › Keep recordings on                     // labs.keep-recordings
 │   their audio, keep their text; Tiro also sends each recording and its entry
 │   to the Storage Box first (`history::archive`)
 ├── History card, entry with audio -> "Saved recording" + "Transcribe again" menu
+│   ├── macOS: Copy audio -> the WAV as a file on the clipboard (history/audio.rs).
+│   │   Paste before deletion or expiry. The clipboard points to the retained file.
 │   ├── Lists every available model installed for the language it would use
 │   ├── A model that takes a language hint (not Parakeet v3/Ultra, GigaAM,
 │   │   Granite, Bark) -> "<model> · Language: <saved language>" menu (Auto when it

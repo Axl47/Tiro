@@ -74,6 +74,7 @@ pub(super) const SCENES: &[Scene] = &[
     ("history", |ui| {
         *ui = portal_fixture();
         ui.history = history::HistoryPane::fixture();
+        ui.settings.labs.keep_recordings = cfg!(target_os = "macos");
         ui.pane = Pane::History;
     }),
     ("history-empty", |ui| {

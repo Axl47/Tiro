@@ -689,6 +689,7 @@ Completed output                         // output
     ├── Retention ("Keep: 7 days" menu) -> Seven days by default, always hard-capped
     ├── Off -> Stop new entries; preserve existing entries
     └── Labs > Keep recordings (off) -> new entries keep their 16 kHz audio   // labs.keep-recordings
+        -> macOS: Copy audio puts the saved WAV on the clipboard as a file
         -> the card's "Transcribe again" menu runs it through any installed model
         -> the new text with Copy and Replace; Clear all and retention delete the audio (labs.md, #1032)
         -> Replace keeps the old text as one of 5 earlier versions: Copy, Use this version (#1177)

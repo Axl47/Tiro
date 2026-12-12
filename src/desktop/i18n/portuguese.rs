@@ -62,6 +62,8 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("Keep recordings", "Manter gravações"),
     ("Keep the audio of dictations saved to History, so you can transcribe them again with another model", "Mantém o áudio dos ditados salvos no Histórico, para transcrevê-los de novo com outro modelo"),
     ("Saved recording", "Gravação salva"),
+    ("Copy audio", "Copiar áudio"),
+    ("Could not copy audio.", "Não foi possível copiar o áudio."),
     ("Transcribe again", "Transcrever de novo"),
     ("Transcribing with {}…", "Transcrevendo com {}…"),
     ("Transcribed again with {}", "Transcrito de novo com {}"),
