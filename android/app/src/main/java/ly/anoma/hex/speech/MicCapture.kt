@@ -13,10 +13,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 import kotlinx.coroutines.flow.MutableStateFlow
+import ly.anoma.hex.history.DictationHistory
 
 internal enum class SpeechPhase { Idle, Opening, Listening, Transcribing }
 
@@ -356,7 +358,20 @@ internal class MicCapture(
                 when (val text = heard.text?.let { SpokenText.format(it, options) }) {
                     null -> complete(ticket, "Couldn’t transcribe. Try again.", failed = true)
                     "" -> complete(ticket, "No speech heard")
-                    else -> complete(ticket, dictationNote(note, heard.note), text, heard.text, options)
+                    else -> {
+                        val audioCount = minOf(ticket.kept, count)
+                        DictationHistory.recordAsync(
+                            context = context,
+                            text = text,
+                            pcm = pcm,
+                            count = audioCount,
+                            durationMs = audioCount * 1000L / 16_000,
+                            language = if (options.translate) "en" else options.spoken.code,
+                            place = place.name.lowercase(Locale.US),
+                            audioOnly = false,
+                        )
+                        complete(ticket, dictationNote(note, heard.note), text, heard.text, options)
+                    }
                 }
             } catch (_: UnsatisfiedLinkError) {
                 complete(ticket, "Speech model unavailable", failed = true)
@@ -515,6 +530,16 @@ internal class MicCapture(
         ticket.kept = kept
         if (ticket.sendAudio && onAudio != null) {
             val clip = pcm.copyOfRange(span.first, span.last + 1)
+            DictationHistory.recordAsync(
+                context = context,
+                text = "",
+                pcm = clip,
+                count = kept,
+                durationMs = kept * 1000L / rate,
+                language = ticket.options.spoken.code,
+                place = place.name.lowercase(Locale.US),
+                audioOnly = true,
+            )
             main.post {
                 if (active === ticket) active = null
                 if (!ticket.cancelled) {

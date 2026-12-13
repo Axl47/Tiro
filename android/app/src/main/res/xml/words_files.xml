@@ -3,4 +3,5 @@
 <paths>
     <cache-path name="words" path="words-out/" />
     <cache-path name="audio" path="audio-out/" />
+    <files-path name="history_audio" path="dictation-history/audio/" />
 </paths>

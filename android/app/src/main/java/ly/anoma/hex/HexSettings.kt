@@ -42,6 +42,8 @@ import androidx.compose.ui.unit.sp
 import ly.anoma.hex.diagnostics.DiagnosticsPage
 import ly.anoma.hex.feedback.Feedback
 import ly.anoma.hex.feedback.FeedbackForm
+import ly.anoma.hex.history.DictationHistory
+import ly.anoma.hex.history.HistoryPage
 import ly.anoma.hex.keyboard.KeyColor
 import ly.anoma.hex.keyboard.ClipboardHistory
 import ly.anoma.hex.keyboard.hexClip
@@ -61,7 +63,7 @@ import ly.anoma.hex.words.WordsRows
 import ly.anoma.hex.words.WordsStore
 
 private enum class Page(val title: Int) {
-    Home(R.string.app_name), Dictation(R.string.settings_dictation), Keyboard(R.string.settings_keyboard), Privacy(R.string.settings_privacy),
+    Home(R.string.app_name), History(R.string.settings_history), Dictation(R.string.settings_dictation), Keyboard(R.string.settings_keyboard), Privacy(R.string.settings_privacy),
     Labs(R.string.settings_labs),
     Language(R.string.settings_dictation_language), Layout(R.string.settings_keyboard_layout), SecondLanguage(R.string.settings_second_language), Height(R.string.settings_keyboard_height),
     Styles(R.string.settings_style),
@@ -370,9 +372,16 @@ internal fun HexSettings(setup: Setup, speech: SpeechPreferences, typing: Typing
                             practiceCut = practiceCard!!.height < it.size.height - 1 || practiceCard!!.width < it.size.width - 1
                         }) { practice = it }
                         Updates.HomeCard()
+                        val historyRevision by DictationHistory.revision.collectAsState()
+                        val historyCount = remember(historyRevision) { DictationHistory.list(context).size }
                         Card {
-                            listOf(Page.Dictation, Page.Keyboard, Page.Privacy, Page.Labs).forEachIndexed { i, dest ->
-                                if (i != 0) Rule()
+                            Entry(
+                                stringResource(Page.History.title),
+                                value = if (historyCount > 0) "$historyCount  ›" else "›",
+                                action = { open(Page.History) },
+                            )
+                            listOf(Page.Dictation, Page.Keyboard, Page.Privacy, Page.Labs).forEach { dest ->
+                                Rule()
                                 Entry(stringResource(dest.title), action = { open(dest) })
                             }
                         }
@@ -383,6 +392,7 @@ internal fun HexSettings(setup: Setup, speech: SpeechPreferences, typing: Typing
                         }
                         Updates.SettingsCard()
                     }
+                    Page.History -> HistoryPage()
                     Page.Dictation -> {
                         Card {
                             Entry(stringResource(R.string.settings_style), value = stringResource(style.label), action = { open(Page.Styles) })
