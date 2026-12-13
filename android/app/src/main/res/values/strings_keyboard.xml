@@ -116,6 +116,8 @@
     <string name="keyboard_action_search">Search</string>
     <string name="keyboard_action_send">Send</string>
     <string name="keyboard_menu_style">Style</string>
+    <string name="keyboard_menu_long_record">Long recording</string>
+    <string name="keyboard_menu_long_record_detail">No limit  ›</string>
     <string name="keyboard_menu_language">Language</string>
     <string name="keyboard_menu_next_dictation">Next dictation</string>
     <string name="keyboard_menu_feedback">Typing feedback</string>

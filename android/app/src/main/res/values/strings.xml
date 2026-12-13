@@ -81,7 +81,7 @@
     <!-- Settings -->
     <string name="settings_history">History</string>
     <string name="history_save_audio">Save audio</string>
-    <string name="history_save_audio_detail">Keep WAV recordings alongside dictations on this phone for 7 days (up to 64 MB)</string>
+    <string name="history_save_audio_detail">Keep WAV recordings alongside dictations on this phone for 7 days (up to 256 MB)</string>
     <string name="history_search_hint">Search dictations…</string>
     <string name="history_empty">Your phone dictations and audio recordings will appear here.</string>
     <string name="history_no_matches">No matching dictations.</string>
@@ -90,10 +90,38 @@
     <string name="history_pause">Pause audio</string>
     <string name="history_share_audio">Share audio</string>
     <string name="history_delete">Delete</string>
+    <string name="history_select">Select</string>
+    <string name="history_select_all">Select all</string>
+    <string name="history_deselect_all">Clear</string>
+    <plurals name="history_selected_count">
+        <item quantity="one">%d selected</item>
+        <item quantity="other">%d selected</item>
+    </plurals>
+    <string name="history_export_folder">Export to folder…</string>
+    <string name="history_exporting">Exporting…</string>
+    <string name="history_exported_detail">Exported %1$d items (%2$d audio, %3$d text)</string>
+    <string name="history_exported_partial">Exported %1$d items (%2$d failed)</string>
+    <string name="history_export_failed">Couldn’t export to that folder.</string>
     <string name="history_clear_all">Clear history</string>
     <string name="history_clear_confirm">Clear all history and audio?</string>
     <string name="history_clear">Clear</string>
     <string name="history_cancel">Cancel</string>
+
+    <!-- Unlimited long recording sheet -->
+    <string name="long_record_title">Long recording</string>
+    <string name="long_record_unlimited">No time limit</string>
+    <string name="long_record_recording">Recording… saved to History &amp; Downloads</string>
+    <string name="long_record_paused">Paused</string>
+    <string name="long_record_saving">Saving audio…</string>
+    <string name="long_record_ready">Ready</string>
+    <string name="long_record_pause">Pause</string>
+    <string name="long_record_resume">Resume</string>
+    <string name="long_record_send">Send audio</string>
+    <string name="long_record_save_only">Save only</string>
+    <string name="long_record_discard">Discard</string>
+    <string name="long_record_discard_confirm">Discard this recording?</string>
+    <string name="long_record_keep">Keep</string>
+    <string name="long_record_retry">Try again</string>
     <string name="settings_dictation">Dictation</string>
     <string name="settings_keyboard">Keyboard</string>
     <string name="settings_privacy">Privacy</string>

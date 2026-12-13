@@ -101,6 +101,33 @@ internal object DictationAudio {
         }
     }
 
+    /** Streams an on-disk WAV [sourceFile] into Android's public `Downloads` (`MediaStore.Downloads`)
+     * without loading the full recording into RAM. */
+    fun saveFileToDownloads(context: Context, sourceFile: File, fileName: String = clipFileName()): Uri? {
+        if (!sourceFile.isFile || sourceFile.length() <= 0L) return null
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, MIME_WAV)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            resolver.openOutputStream(uri)?.use { out ->
+                sourceFile.inputStream().use { input -> input.copyTo(out) }
+                out.flush()
+            } ?: throw IllegalStateException("Could not open MediaStore output stream")
+            val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, ready, null, null)
+            pruneDownloads(context, keepUri = uri)
+            uri
+        } catch (_: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
     /** Keeps only the newest [MAX_DOWNLOAD_FILES] clips created by this app in `MediaStore.Downloads`. */
     private fun pruneDownloads(context: Context, keepUri: Uri) {
         val resolver = context.contentResolver

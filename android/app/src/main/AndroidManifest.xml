@@ -77,6 +77,9 @@
         <activity android:name=".QuickDictationActivity" android:exported="false" android:theme="@style/HexSheet"
             android:taskAffinity="" android:launchMode="singleTask" android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale" />
+        <activity android:name=".LongRecordingActivity" android:exported="false" android:theme="@style/HexSheet"
+            android:taskAffinity="" android:launchMode="singleTask" android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale" />
         <!-- Labs › Keyboard › Answer apps' speech requests. Off in the manifest: the Labs switch enables it, so with the
              lab off Android never offers Hex as a speech app. Exported because any app (SwiftKey's mic) may send the
              request; it records only while its bar is on screen. Standard launch mode in the caller's task, so the

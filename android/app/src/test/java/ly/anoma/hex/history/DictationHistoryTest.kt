@@ -3,7 +3,9 @@ package ly.anoma.hex.history
 import java.io.File
 import java.nio.file.Files
 import java.util.Locale
+import java.util.TimeZone
 import ly.anoma.hex.speech.DictationAudio
+import ly.anoma.hex.speech.StreamingWavWriter
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -118,5 +120,50 @@ class DictationHistoryTest {
         val now = 1_700_000_000_000L
         assertEquals("Just now", DictationHistory.formatTimestamp(now - 10_000L, now, Locale.US))
         assertEquals("12m ago", DictationHistory.formatTimestamp(now - 12 * 60_000L, now, Locale.US))
+    }
+
+    @Test
+    fun exportStemDeduplicatesSameSecond() {
+        val utc = TimeZone.getTimeZone("UTC")
+        val ts = 1_700_000_000_000L // 2023-11-14 22:13:20 UTC
+        val e1 = DictationEntry("a", ts, "one", 1000, "en", "keyboard")
+        val e2 = DictationEntry("b", ts + 200, "two", 1000, "en", "keyboard")
+        val e3 = DictationEntry("c", ts + 500, "three", 1000, "en", "keyboard")
+        val used = HashSet<String>()
+        assertEquals("hex-20231114-221320", DictationHistory.exportStem(e1, used, utc))
+        assertEquals("hex-20231114-221320-2", DictationHistory.exportStem(e2, used, utc))
+        assertEquals("hex-20231114-221320-3", DictationHistory.exportStem(e3, used, utc))
+    }
+
+    @Test
+    fun streamingWavWriterMatchesEncodeWavAndImportsViaAddFromFile() {
+        val root = tempRoot()
+        val tempWav = File(root, "streamed.wav")
+        val chunk1 = shortArrayOf(0, 1000, -1000, 32767)
+        val chunk2 = shortArrayOf(-32768, 42, -42)
+        val combined = chunk1 + chunk2
+
+        val writer = StreamingWavWriter(tempWav, sampleRate = 16_000)
+        writer.open()
+        writer.write(chunk1, chunk1.size)
+        writer.write(chunk2, chunk2.size)
+        val writtenSamples = writer.finish()
+
+        assertEquals(combined.size.toLong(), writtenSamples)
+        val expected = DictationAudio.encodeWav(combined, combined.size, rate = 16_000)
+        assertArrayEquals(expected, tempWav.readBytes())
+
+        val store = DictationHistoryStore(File(root, "history"))
+        val entry = store.addFromFile(
+            text = "",
+            sourceWav = tempWav,
+            durationMs = 450_000L,
+            language = "en",
+            place = "long_recording",
+            audioOnly = true,
+        )
+        val storedFile = store.audioFileFor(entry)
+        assertNotNull(storedFile)
+        assertArrayEquals(expected, storedFile!!.readBytes())
     }
 }

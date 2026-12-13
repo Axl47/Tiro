@@ -616,6 +616,19 @@ class HexKeyboard : InputMethodService() {
     internal fun finishSpeechAsAudio() {
         if (capture.phase == SpeechPhase.Listening || capture.phase == SpeechPhase.Opening) capture.finishAsAudio()
     }
+    /** Launches the unlimited-duration recording sheet over the active app, passing the foreground package
+     * so Send audio can deliver directly back to it. */
+    internal fun openLongRecording() {
+        capture.cancel()
+        val intent = Intent(this, ly.anoma.hex.LongRecordingActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            currentInputEditorInfo?.packageName?.let {
+                putExtra(ly.anoma.hex.LongRecordingActivity.EXTRA_TARGET_PACKAGE, it)
+            }
+            putExtra(ly.anoma.hex.LongRecordingActivity.EXTRA_LANGUAGE, preferences.spoken.code)
+        }
+        runCatching { startActivity(intent) }
+    }
     internal fun cancelSpeech() = capture.cancelLatest()
 
     /** The bar records as it appears, with [beginSpeech]'s guards: a field or microphone that can't dictate

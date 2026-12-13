@@ -1,19 +1,30 @@
 package ly.anoma.hex.history
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.core.content.FileProvider
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import ly.anoma.hex.speech.DictationAudio
 import ly.anoma.hex.words.Json
 import ly.anoma.hex.words.StrictJson
+
+/** Result of exporting selected history entries into a user-chosen SAF folder. */
+internal data class ExportSummary(
+    val entries: Int,
+    val audioFiles: Int,
+    val textFiles: Int,
+    val failed: Int,
+)
 
 /** A single phone dictation or audio-only clip stored locally on the device. */
 internal data class DictationEntry(
@@ -64,6 +75,48 @@ internal class DictationHistoryStore(
             val target = File(audioDir, name)
             val tmp = File(audioDir, "$name.tmp")
             tmp.writeBytes(wavBytes)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            savedFile = name
+        }
+        val entry = DictationEntry(
+            id = id,
+            timestampMs = ts,
+            text = text,
+            durationMs = durationMs.coerceAtLeast(0L),
+            language = language,
+            place = place,
+            audioOnly = audioOnly,
+            audioFile = savedFile,
+        )
+        val updated = pruneLocked(listOf(entry) + readEntries())
+        writeEntries(updated)
+        updated.firstOrNull { it.id == id } ?: entry
+    }
+
+    /** Adds an entry whose WAV audio already lives on disk (e.g. a long streamed recording) without loading
+     * the whole file into RAM. Copies [sourceWav] into history storage atomically. */
+    fun addFromFile(
+        text: String,
+        sourceWav: File?,
+        durationMs: Long,
+        language: String,
+        place: String,
+        audioOnly: Boolean = false,
+    ): DictationEntry = synchronized(lock) {
+        val ts = nowMs()
+        val id = "$ts-${UUID.randomUUID().toString().take(8)}"
+        var savedFile: String? = null
+        if (sourceWav != null && sourceWav.isFile && sourceWav.length() > 0L) {
+            audioDir.mkdirs()
+            val name = "$id.wav"
+            val target = File(audioDir, name)
+            val tmp = File(audioDir, "$name.tmp")
+            sourceWav.inputStream().use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            }
             if (!tmp.renameTo(target)) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
@@ -175,7 +228,7 @@ internal class DictationHistoryStore(
     companion object {
         const val RETENTION_MS = 7L * 24 * 60 * 60 * 1000
         const val MAX_ENTRIES = 200
-        const val MAX_AUDIO_BYTES = 64L * 1024 * 1024
+        const val MAX_AUDIO_BYTES = 256L * 1024 * 1024
 
         internal fun encodeEntries(entries: List<DictationEntry>): String = buildString {
             append('[')
@@ -222,6 +275,7 @@ internal class DictationHistoryStore(
 internal object DictationHistory {
     private const val PREFS_FILE = "history"
     private const val KEY_SAVE_AUDIO = "save_audio"
+    private const val KEY_LAST_EXPORT_TREE = "last_export_tree"
     private const val DIR_NAME = "dictation-history"
 
     /** Increments on every add, delete, or clear so open UI surfaces reload immediately. */
@@ -282,6 +336,29 @@ internal object DictationHistory {
         }
     }
 
+    /** Synchronously records a finalized WAV file (e.g. from unlimited recording mode) without buffering in RAM. */
+    fun recordFile(
+        context: Context,
+        text: String,
+        sourceWav: File?,
+        durationMs: Long,
+        language: String,
+        place: String,
+        audioOnly: Boolean = false,
+    ): DictationEntry {
+        val app = context.applicationContext
+        val entry = store(app).addFromFile(
+            text = text,
+            sourceWav = sourceWav,
+            durationMs = durationMs,
+            language = language,
+            place = place,
+            audioOnly = audioOnly,
+        )
+        revision.value++
+        return entry
+    }
+
     fun list(context: Context): List<DictationEntry> = store(context).list()
 
     fun delete(context: Context, id: String) {
@@ -300,6 +377,99 @@ internal object DictationHistory {
         return runCatching {
             FileProvider.getUriForFile(context, "${context.packageName}.words", file)
         }.getOrNull()
+    }
+
+    fun lastExportFolderUri(context: Context): Uri? =
+        context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_EXPORT_TREE, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+    /** Computes a unique chronological filename stem (without extension) for [entry]. */
+    fun exportStem(
+        entry: DictationEntry,
+        used: MutableSet<String>,
+        timeZone: TimeZone = TimeZone.getDefault(),
+    ): String {
+        val fmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).apply { this.timeZone = timeZone }
+        val base = "hex-${fmt.format(Date(entry.timestampMs))}"
+        if (used.add(base)) return base
+        var n = 2
+        while (!used.add("$base-$n")) n++
+        return "$base-$n"
+    }
+
+    /** Exports [entries] (matching `.wav` audio and/or `.txt` transcript files) into the SAF folder [treeUri]. */
+    fun exportToFolder(context: Context, treeUri: Uri, entries: List<DictationEntry>): ExportSummary {
+        val app = context.applicationContext
+        val resolver = app.contentResolver
+        runCatching {
+            resolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        app.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+            .edit().putString(KEY_LAST_EXPORT_TREE, treeUri.toString()).apply()
+
+        val parentId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
+        val usedStems = HashSet<String>()
+        var exportedEntries = 0
+        var audioCount = 0
+        var textCount = 0
+        var failed = 0
+
+        for (entry in entries.sortedBy { it.timestampMs }) {
+            val stem = exportStem(entry, usedStems)
+            var wroteAny = false
+            var entryFailed = false
+
+            val audio = audioFile(app, entry)
+            if (audio != null) {
+                val ok = runCatching {
+                    val docUri = DocumentsContract.createDocument(resolver, parentUri, DictationAudio.MIME_WAV, "$stem.wav")
+                        ?: error("createDocument returned null")
+                    resolver.openOutputStream(docUri)?.use { out ->
+                        audio.inputStream().use { input -> input.copyTo(out) }
+                        out.flush()
+                    } ?: error("openOutputStream returned null")
+                    true
+                }.getOrDefault(false)
+                if (ok) { audioCount++; wroteAny = true } else entryFailed = true
+            }
+
+            if (entry.text.isNotBlank()) {
+                val ok = runCatching {
+                    val docUri = DocumentsContract.createDocument(resolver, parentUri, "text/plain", "$stem.txt")
+                        ?: error("createDocument returned null")
+                    resolver.openOutputStream(docUri)?.use { out ->
+                        out.write(entry.text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("openOutputStream returned null")
+                    true
+                }.getOrDefault(false)
+                if (ok) { textCount++; wroteAny = true } else entryFailed = true
+            }
+
+            if (wroteAny) exportedEntries++
+            if (entryFailed) failed++
+        }
+        return ExportSummary(exportedEntries, audioCount, textCount, failed)
+    }
+
+    /** Runs [exportToFolder] off the UI thread and posts the result via [onDone]. */
+    fun exportToFolderAsync(
+        context: Context,
+        treeUri: Uri,
+        entries: List<DictationEntry>,
+        onDone: (ExportSummary) -> Unit,
+    ) {
+        val app = context.applicationContext
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        io.execute {
+            val summary = runCatching { exportToFolder(app, treeUri, entries) }
+                .getOrElse { ExportSummary(0, 0, 0, entries.size) }
+            main.post { onDone(summary) }
+        }
     }
 
     /** Formats a clip duration in milliseconds as `m:ss` (e.g. `0:04`, `1:23`). */
