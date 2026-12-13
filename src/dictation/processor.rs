@@ -336,7 +336,7 @@ impl Profiles {
         // Scribe rewrites casing, so the person's exact corrections run after it.
         let scribed;
         let transcript = if crate::labs::scribe_cleanup() {
-            scribed = crate::dictation::cleanup::live::finish(
+            scribed = crate::dictation::tiro_cleanup::live::finish(
                 transcript,
                 &self.cleanup_vocabulary(context),
                 context.application.as_deref(),

@@ -3,7 +3,7 @@
 //! a mishearing of it. The model tolerates unrelated terms, so this pre-match
 //! may be loose, but it allows only twelve.
 
-use crate::dictation::cleanup::faithful::distance;
+use crate::dictation::tiro_cleanup::faithful::distance;
 use crate::dictation::vocabulary::VocabularyEntry;
 
 const LIMIT: usize = 12;

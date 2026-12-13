@@ -53,7 +53,7 @@ pub(super) fn handle(
     let Ok(request) = serde_json::from_slice::<Request>(&body) else {
         return HttpResponse::code(400, "invalid-body");
     };
-    let cleaned = crate::dictation::cleanup::apply(
+    let cleaned = crate::dictation::tiro_cleanup::apply(
         &request.text,
         &crate::dictation::vocabulary::entries(),
         request.app.as_deref(),

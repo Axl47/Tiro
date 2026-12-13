@@ -272,7 +272,7 @@ impl DictationOutput {
 /// records are reused only when the finish, which reads the app again, sees
 /// the same one.
 fn note_focus_for_cleanup() {
-    if !crate::dictation::cleanup::live::wanted() {
+    if !crate::dictation::tiro_cleanup::live::wanted() {
         return;
     }
     let spawned = thread::Builder::new()
@@ -318,7 +318,7 @@ pub(crate) fn run(
     engine.share();
     // Cleans finished sentences while a dictation records, so the finish
     // only waits on the last one.
-    crate::dictation::cleanup::live::start();
+    crate::dictation::tiro_cleanup::live::start();
     // Drop audio/hotkeys and close the job queue before joining slow output on
     // every exit, including failures during startup or recording.
     let mut output = OutputWorker {
@@ -797,7 +797,7 @@ pub(crate) fn run(
                         .is_some_and(|host| host.recording_since(&timeline).is_some()) => {}
                 HotkeyEvent::Start { raw } if !capture.is_recording() && !start_pending => {
                     recording_raw = raw;
-                    crate::dictation::cleanup::live::set_raw(raw);
+                    crate::dictation::tiro_cleanup::live::set_raw(raw);
                     if !raw {
                         note_focus_for_cleanup();
                     }

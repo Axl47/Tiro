@@ -32,7 +32,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use super::loopback::Loopback;
-use crate::dictation::cleanup::precleaned::Precleaned;
+use crate::dictation::tiro_cleanup::precleaned::Precleaned;
 
 pub(super) type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
 

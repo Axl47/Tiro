@@ -2,7 +2,7 @@
 pub(crate) mod audio;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod browser_page;
-pub(crate) mod cleanup;
+pub(crate) mod tiro_cleanup;
 #[cfg(target_os = "macos")]
 pub(crate) mod config;
 #[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
@@ -946,7 +946,7 @@ impl DictationCapture {
 
     fn start_with_pre_roll(&mut self, now: CaptureInstant, duration: Duration, intentional: bool) {
         // Loads the cleanup model while the person speaks, if it went idle.
-        crate::dictation::cleanup::prepare();
+        crate::dictation::tiro_cleanup::prepare();
         let pre_roll = samples_for(duration, self.sample_rate).min(self.ring.len());
         let mut recording = Recording::new(now, self.sample_rate);
         recording.intentional = intentional;

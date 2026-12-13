@@ -394,7 +394,7 @@ pub struct TranscriptionEngine {
     /// Whether dictation streams publish their text as they go, asked as
     /// each stream begins: Labs › Live text, a
     /// [`crate::dictation::live_text::Demand`], or cleanup while recording
-    /// ([`crate::dictation::cleanup::live`]).
+    /// ([`crate::dictation::tiro_cleanup::live`]).
     live_text: fn() -> bool,
     held: Held,
     /// Whether the worker is running a dictation stream or finish.
@@ -559,7 +559,7 @@ impl TranscriptionEngine {
             live_text: || {
                 crate::labs::live_text()
                     || crate::dictation::live_text::demanded()
-                    || crate::dictation::cleanup::live::wanted()
+                    || crate::dictation::tiro_cleanup::live::wanted()
             },
             held,
             dictating,
