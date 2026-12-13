@@ -23,9 +23,6 @@ use crate::history::{
 };
 use crate::transcription::models::TranscriptionModelId;
 
-#[cfg(target_os = "macos")]
-mod audio;
-
 #[derive(Default)]
 pub(super) struct HistoryPane {
     store: Option<History>,
@@ -36,8 +33,6 @@ pub(super) struct HistoryPane {
     pub(super) selected: Option<u64>,
     pub(super) clear_armed: bool,
     pub(super) copied: Option<u64>,
-    #[cfg(target_os = "macos")]
-    audio_copy: Option<audio::Feedback>,
     error: Option<String>,
     /// Labs › Dictation stats: every retained entry summed up, while on.
     pub(super) stats: Option<HistoryStats>,
@@ -135,8 +130,6 @@ impl HistoryPane {
     /// stats are summed again only when the entries or the toggle changed.
     pub(super) fn poll(&mut self, visible: bool) -> bool {
         let answered = self.poll_again();
-        #[cfg(target_os = "macos")]
-        let answered = self.audio_copy.take_if(|copy| copy.expired()).is_some() || answered;
         if !visible || self.store.is_none() {
             return answered;
         }
@@ -206,9 +199,6 @@ impl HistoryPane {
             latency_ms: 910,
             fallback: None,
         });
-        if cfg!(target_os = "macos") {
-            rewritten.recording_bytes = 134_444;
-        }
         Self {
             entries: vec![
                 entry(
@@ -923,8 +913,6 @@ fn again_section(ui: &Ui, p: Paint, id: u64, layer: &mut Vec<El>) -> El {
         .build(p.k, layer)
         .label(tr("Transcribe again"))
         .a11y_value(current.clone());
-    #[cfg(target_os = "macos")]
-    let menu = audio::actions(ui, p, id, menu);
     let mut section = col()
         .key("again")
         .gap(6.0)
