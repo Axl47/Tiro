@@ -709,46 +709,88 @@ class HexKeyboard : InputMethodService() {
         bar?.setLevel(level); view?.setLevel(level)
     }
     /** Encodes a captured recording as a WAV file and attaches it to the active app (via IME `commitContent`
-     * if supported, otherwise clipboard URI + tap-to-share strip notice). */
+     * if the editor explicitly accepts audio, otherwise saved to public `Downloads` so it appears at the top
+     * of Android's native file browser, with clipboard URI + tap-to-share strip notice). */
     private fun commitAudio(pcm: ShortArray, count: Int, spokenIn: Int) {
+        val acceptsDirect = DictationAudio.editorAcceptsAudio(currentInputEditorInfo)
+        val fileName = DictationAudio.clipFileName()
         words.execute {
-            val uri = runCatching { DictationAudio.writeCacheWav(applicationContext, pcm, count) }.getOrNull()
-            main.post {
-                if (uri == null) {
-                    view?.notice(StripNotice(getString(R.string.keyboard_note_audio_failed),
-                        getString(R.string.keyboard_note_dismiss), tap = {}, dismiss = {}))
-                    return@post
+            val wav = DictationAudio.encodeWav(pcm, count)
+            if (acceptsDirect) {
+                val cacheUri = runCatching { DictationAudio.writeCacheWav(applicationContext, wav, fileName) }.getOrNull()
+                main.post {
+                    if (cacheUri != null && DictationAudio.tryCommitContent(currentInputConnection, currentInputEditorInfo, cacheUri)) {
+                        showAudioResult(DictationAudio.Result.Committed(cacheUri))
+                    } else {
+                        saveAudioToDownloads(wav, fileName)
+                    }
                 }
-                val result = DictationAudio.deliver(this, currentInputConnection, currentInputEditorInfo, uri)
-                val note = when (result) {
-                    is DictationAudio.Result.Committed -> StripNotice(
-                        getString(R.string.keyboard_note_audio_attached),
-                        getString(R.string.keyboard_note_dismiss),
-                        tap = {}, dismiss = {},
-                    )
-                    is DictationAudio.Result.Copied -> StripNotice(
-                        getString(R.string.keyboard_note_audio_copied),
-                        getString(R.string.keyboard_note_dismiss),
-                        tap = {
-                            runCatching {
-                                startActivity(DictationAudio.shareIntent(result.uri, getString(R.string.keyboard_share_audio)))
-                            }
-                        },
-                        dismiss = {},
-                    )
-                    DictationAudio.Result.Failed -> StripNotice(
-                        getString(R.string.keyboard_note_audio_failed),
-                        getString(R.string.keyboard_note_dismiss),
-                        tap = {}, dismiss = {},
-                    )
-                }
-                view?.notice(note)
-                if (result is DictationAudio.Result.Committed) {
-                    main.postDelayed({ if (view?.shownNotice === note) view?.notice(null) }, LEARNED_NOTICE_MS)
-                }
-                leaveVoiceOnly()
+            } else {
+                saveAudioToDownloads(wav, fileName)
             }
         }
+    }
+
+    private fun saveAudioToDownloads(wav: ByteArray, fileName: String) {
+        words.execute {
+            val savedUri = runCatching { DictationAudio.saveToDownloads(applicationContext, wav, fileName) }.getOrNull()
+            val fallbackUri = if (savedUri == null) {
+                runCatching { DictationAudio.writeCacheWav(applicationContext, wav, fileName) }.getOrNull()
+            } else null
+            main.post {
+                val pkg = currentInputEditorInfo?.packageName
+                val result = when {
+                    savedUri != null -> {
+                        DictationAudio.copyUriToClipboard(this, savedUri, pkg)
+                        DictationAudio.Result.Saved(savedUri, fileName)
+                    }
+                    fallbackUri != null && DictationAudio.copyUriToClipboard(this, fallbackUri, pkg) ->
+                        DictationAudio.Result.Copied(fallbackUri)
+                    else -> DictationAudio.Result.Failed
+                }
+                showAudioResult(result)
+            }
+        }
+    }
+
+    private fun showAudioResult(result: DictationAudio.Result) {
+        val note = when (result) {
+            is DictationAudio.Result.Committed -> StripNotice(
+                getString(R.string.keyboard_note_audio_attached),
+                getString(R.string.keyboard_note_dismiss),
+                tap = {}, dismiss = {},
+            )
+            is DictationAudio.Result.Saved -> StripNotice(
+                getString(R.string.keyboard_note_audio_saved),
+                getString(R.string.keyboard_note_dismiss),
+                tap = {
+                    runCatching {
+                        startActivity(DictationAudio.shareIntent(result.uri, getString(R.string.keyboard_share_audio)))
+                    }
+                },
+                dismiss = {},
+            )
+            is DictationAudio.Result.Copied -> StripNotice(
+                getString(R.string.keyboard_note_audio_copied),
+                getString(R.string.keyboard_note_dismiss),
+                tap = {
+                    runCatching {
+                        startActivity(DictationAudio.shareIntent(result.uri, getString(R.string.keyboard_share_audio)))
+                    }
+                },
+                dismiss = {},
+            )
+            DictationAudio.Result.Failed -> StripNotice(
+                getString(R.string.keyboard_note_audio_failed),
+                getString(R.string.keyboard_note_dismiss),
+                tap = {}, dismiss = {},
+            )
+        }
+        view?.notice(note)
+        if (result is DictationAudio.Result.Committed) {
+            main.postDelayed({ if (view?.shownNotice === note) view?.notice(null) }, LEARNED_NOTICE_MS)
+        }
+        leaveVoiceOnly()
     }
 
     /** A dictation's text, for the field it was spoken in ([spokenIn]): typed there even with the keyboard hidden, or

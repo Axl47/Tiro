@@ -4,6 +4,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DictationAudioTest {
@@ -30,5 +32,24 @@ class DictationAudioTest {
         for (i in samples.indices) {
             assertEquals(samples[i], buf.getShort(44 + i * 2))
         }
+    }
+
+    @Test
+    fun clipFileNameUsesChronologicalHexDictationWavFormat() {
+        val name = DictationAudio.clipFileName(1_700_000_000_000L)
+        assertTrue(name.startsWith("hex-dictation-"))
+        assertTrue(name.endsWith(".wav"))
+        assertEquals("hex-dictation-YYYYMMDD-HHMMSS.wav".length, name.length)
+    }
+
+    @Test
+    fun acceptsAudioMimesRequiresExplicitAudioType() {
+        assertFalse(DictationAudio.acceptsAudioMimes(emptyArray()))
+        assertFalse(DictationAudio.acceptsAudioMimes(arrayOf("image/png", "image/gif")))
+        assertFalse(DictationAudio.acceptsAudioMimes(arrayOf("*/*")))
+        assertFalse(DictationAudio.acceptsAudioMimes(arrayOf("audio/mpeg")))
+        assertTrue(DictationAudio.acceptsAudioMimes(arrayOf("audio/wav")))
+        assertTrue(DictationAudio.acceptsAudioMimes(arrayOf("audio/x-wav")))
+        assertTrue(DictationAudio.acceptsAudioMimes(arrayOf("audio/*")))
     }
 }

@@ -37,6 +37,7 @@
     <string name="keyboard_cancel_dictation">Cancel dictation</string>
     <string name="keyboard_send_audio">Send audio clip</string>
     <string name="keyboard_note_audio_attached">Audio attached</string>
+    <string name="keyboard_note_audio_saved">Saved to Downloads · Tap to share</string>
     <string name="keyboard_note_audio_copied">Audio copied · Tap to share</string>
     <string name="keyboard_note_audio_failed">Couldn’t save audio</string>
     <string name="keyboard_share_audio">Share audio clip</string>
