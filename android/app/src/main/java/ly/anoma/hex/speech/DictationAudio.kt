@@ -3,11 +3,14 @@ package ly.anoma.hex.speech
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.inputmethod.EditorInfo
@@ -36,6 +39,7 @@ internal object DictationAudio {
 
     sealed class Result {
         data class Committed(val uri: Uri) : Result()
+        data class Sent(val uri: Uri) : Result()
         data class Saved(val uri: Uri, val displayName: String) : Result()
         data class Copied(val uri: Uri) : Result()
         object Failed : Result()
@@ -188,6 +192,37 @@ internal object DictationAudio {
             clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Dictation audio", uri))
             true
         }.getOrDefault(false)
+    }
+
+    /** Builds a direct `ACTION_SEND` intent targeting [targetPackage] (skipping Android's share sheet)
+     * when that foreground app exposes an exported activity that accepts `audio/wav`. Returns `null`
+     * if the app does not declare a handler (or is Hex itself). */
+    fun directShareIntent(context: Context, targetPackage: String?, uri: Uri): Intent? {
+        if (targetPackage.isNullOrEmpty() || targetPackage == context.packageName) return null
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = MIME_WAV
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("Dictation audio", uri)
+            setPackage(targetPackage)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val matches = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        }.getOrDefault(emptyList()).filter { it.activityInfo?.exported == true }
+        if (matches.isEmpty()) return null
+        if (matches.size == 1) {
+            val info = matches[0].activityInfo
+            intent.component = ComponentName(info.packageName, info.name)
+        }
+        return intent
     }
 
     /** Launches Android's share sheet for [uri] so the user can drop the clip straight into any app. */

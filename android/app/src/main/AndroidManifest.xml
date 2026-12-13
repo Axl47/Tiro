@@ -16,6 +16,11 @@
          input method may read; declared so package visibility never hides the provider. -->
     <queries>
         <provider android:authorities="user_dictionary" />
+        <!-- Direct audio clip delivery to the foreground app when it handles ACTION_SEND for WAV. -->
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="audio/wav" />
+        </intent>
     </queries>
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
         android:theme="@style/HexApp" android:allowBackup="false"

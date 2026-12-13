@@ -708,11 +708,15 @@ class HexKeyboard : InputMethodService() {
     private fun showLevel(level: Float) {
         bar?.setLevel(level); view?.setLevel(level)
     }
-    /** Encodes a captured recording as a WAV file and attaches it to the active app (via IME `commitContent`
-     * if the editor explicitly accepts audio, otherwise saved to public `Downloads` so it appears at the top
-     * of Android's native file browser, with clipboard URI + tap-to-share strip notice). */
+    /** Encodes a captured recording as a WAV file and delivers it to the active app:
+     * 1. Direct IME `commitContent` if the editor explicitly accepts audio MIME types.
+     * 2. Saved to public `Downloads` (`MediaStore.Downloads`), and immediately sent via a direct
+     *    `ACTION_SEND` intent to the foreground app (skipping the share sheet) if that app accepts
+     *    `audio/wav` (e.g. Annex, WhatsApp).
+     * 3. Otherwise kept in `Downloads` + clipboard URI with a tap-to-share strip notice. */
     private fun commitAudio(pcm: ShortArray, count: Int, spokenIn: Int) {
         val acceptsDirect = DictationAudio.editorAcceptsAudio(currentInputEditorInfo)
+        val targetPkg = currentInputEditorInfo?.packageName
         val fileName = DictationAudio.clipFileName()
         words.execute {
             val wav = DictationAudio.encodeWav(pcm, count)
@@ -722,23 +726,35 @@ class HexKeyboard : InputMethodService() {
                     if (cacheUri != null && DictationAudio.tryCommitContent(currentInputConnection, currentInputEditorInfo, cacheUri)) {
                         showAudioResult(DictationAudio.Result.Committed(cacheUri))
                     } else {
-                        saveAudioToDownloads(wav, fileName)
+                        saveAudioToDownloads(wav, fileName, targetPkg)
                     }
                 }
             } else {
-                saveAudioToDownloads(wav, fileName)
+                saveAudioToDownloads(wav, fileName, targetPkg)
             }
         }
     }
 
-    private fun saveAudioToDownloads(wav: ByteArray, fileName: String) {
+    private fun saveAudioToDownloads(wav: ByteArray, fileName: String, capturedPkg: String?) {
         words.execute {
             val savedUri = runCatching { DictationAudio.saveToDownloads(applicationContext, wav, fileName) }.getOrNull()
             val fallbackUri = if (savedUri == null) {
                 runCatching { DictationAudio.writeCacheWav(applicationContext, wav, fileName) }.getOrNull()
             } else null
             main.post {
-                val pkg = currentInputEditorInfo?.packageName
+                val pkg = currentInputEditorInfo?.packageName ?: capturedPkg
+                val deliveryUri = savedUri ?: fallbackUri
+                val direct = deliveryUri?.let { DictationAudio.directShareIntent(this, pkg, it) }
+                if (deliveryUri != null && direct != null) {
+                    val sent = runCatching {
+                        startActivity(direct)
+                        true
+                    }.getOrDefault(false)
+                    if (sent) {
+                        showAudioResult(DictationAudio.Result.Sent(deliveryUri))
+                        return@post
+                    }
+                }
                 val result = when {
                     savedUri != null -> {
                         DictationAudio.copyUriToClipboard(this, savedUri, pkg)
@@ -757,6 +773,11 @@ class HexKeyboard : InputMethodService() {
         val note = when (result) {
             is DictationAudio.Result.Committed -> StripNotice(
                 getString(R.string.keyboard_note_audio_attached),
+                getString(R.string.keyboard_note_dismiss),
+                tap = {}, dismiss = {},
+            )
+            is DictationAudio.Result.Sent -> StripNotice(
+                getString(R.string.keyboard_note_audio_sent),
                 getString(R.string.keyboard_note_dismiss),
                 tap = {}, dismiss = {},
             )
@@ -787,7 +808,7 @@ class HexKeyboard : InputMethodService() {
             )
         }
         view?.notice(note)
-        if (result is DictationAudio.Result.Committed) {
+        if (result is DictationAudio.Result.Committed || result is DictationAudio.Result.Sent) {
             main.postDelayed({ if (view?.shownNotice === note) view?.notice(null) }, LEARNED_NOTICE_MS)
         }
         leaveVoiceOnly()
