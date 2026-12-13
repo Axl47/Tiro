@@ -181,7 +181,7 @@ internal class SwipePreview(private val post: (Runnable) -> Unit) {
 
     fun next() { generation++; last = 0L }
 
-    fun schedule(stroke: SwipeStroke, reader: SwipeReader, grid: KeyGrid, previous: String?, show: (List<String>) -> Unit) {
+    fun schedule(stroke: SwipeStroke, context: KeyboardEngine.SwipeContext, grid: KeyGrid, show: (List<String>) -> Unit) {
         val now = SystemClock.uptimeMillis()
         if (inFlight || stroke.count < 3 || now - last < INTERVAL_MS) return
         inFlight = true; last = now
@@ -189,7 +189,7 @@ internal class SwipePreview(private val post: (Runnable) -> Unit) {
         val xs = stroke.xs.copyOf(n); val ys = stroke.ys.copyOf(n); val ts = stroke.ts.copyOf(n)
         val generation = generation
         worker.execute {
-            val words = reader.ranked(reader.decode(xs, ys, ts, n, grid, previous, 3).candidates)
+            val words = context.decodeRanked(xs, ys, ts, n, grid, 3)
             post(Runnable { inFlight = false; if (generation == this.generation) show(words) })
         }
     }

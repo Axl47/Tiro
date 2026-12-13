@@ -111,6 +111,9 @@
     <string name="dictation_vocabulary_detail">Spell names and terms your way</string>
     <string name="dictation_vocabulary_hint">One name or term per line</string>
     <string name="settings_keyboard_layout">Keyboard layout</string>
+    <string name="settings_second_language">Second typing language</string>
+    <string name="settings_second_language_off">Off</string>
+    <string name="settings_second_language_detail">Autocorrect, suggestions and swipe in a second language on the same keys</string>
     <string name="settings_layout_follows">Follows dictation · %1$s</string>
     <string name="settings_layout_automatic_detail">Follows your dictation language</string>
     <string name="settings_keyboard_height">Height</string>

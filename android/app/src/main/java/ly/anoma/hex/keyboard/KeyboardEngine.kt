@@ -13,6 +13,7 @@ import ly.anoma.hex.speech.DictationText
 import ly.anoma.hex.speech.Spoken
 import ly.anoma.hex.speech.SpokenText
 import ly.anoma.hex.typing.AdaptiveTouch
+import ly.anoma.hex.typing.BilingualTyping
 import ly.anoma.hex.typing.Correction
 import ly.anoma.hex.typing.FastTaps
 import ly.anoma.hex.typing.KeyGrid
@@ -98,6 +99,8 @@ internal class KeyboardEngine(
     private val fastTaps: () -> FastTaps? = { null },
     /** Labs › Keyboard › Learn new words: adds a spelling (and its model's language) to Android's personal dictionary. */
     private val learnWord: ((String, String) -> Unit)? = null,
+    /** Settings › Keyboard › Second typing language: optional bilingual partner model code (e.g. "en" on "es"). */
+    private val secondaryTypingLanguage: () -> String? = { null },
 ) {
     private companion object {
         /** The fix and the decoder's readings wait for this pause in typing: working them out costs a
@@ -111,6 +114,7 @@ internal class KeyboardEngine(
     var surface: KeyboardSurface? = null
     private val models = HashMap<String, SpatialDecoder>()
     private var word: TypingWord? = null
+    private var partnerWord: TypingWord? = null
     private var editor: EditorInfo? = null
     // Whether the field reads words at all (suggestions, next words, swipes, tap correction) and whether it
     // also autocorrects on space and punctuation: a field asking for no suggestions keeps the words, not the fix.
@@ -292,7 +296,7 @@ internal class KeyboardEngine(
         exactField = field.exact
         keyEventEditor = field.keyEvents
         learnsTyping = field.learns
-        resetTyping(); word = null; clearSpaces(); forgetSwipe(); toldSwipe = false
+        resetTyping(); word = null; partnerWord = null; clearSpaces(); forgetSwipe(); toldSwipe = false
         adaptive = adaptiveTouch(); adaptive?.beginSession()
         fast = fastTaps()
         pad = Pad.of(attribute.inputType)
@@ -362,6 +366,7 @@ internal class KeyboardEngine(
 
     /** Suggest swear words changed: the current word's suggestions follow at once. */
     fun swearWordsChanged() {
+        partnerWord?.suggestSwearWords = feedback.suggestSwearWords
         word?.let {
             it.suggestSwearWords = feedback.suggestSwearWords
             showSuggestions(it)
@@ -369,6 +374,7 @@ internal class KeyboardEngine(
     }
 
     fun letterSpacesChanged() {
+        partnerWord?.letterSpaces = feedback.letterSpaces
         word?.let {
             it.letterSpaces = feedback.letterSpaces
             showSuggestions(it)
@@ -376,6 +382,7 @@ internal class KeyboardEngine(
     }
 
     fun shiftedWordsChanged() {
+        partnerWord?.shiftedWords = feedback.shiftedWords
         word?.let {
             it.shiftedWords = feedback.shiftedWords
             showSuggestions(it)
@@ -502,7 +509,7 @@ internal class KeyboardEngine(
     fun symbolsPage() { adaptive?.forget(); resetTyping(); pad = null; symbols = true; more = false; showPlane() }
     private fun resetTyping() {
         endComposing()
-        cancelChip(); word?.reset(); undo = null; expectedCaret = -1; pendingCarets.clear(); prefix = ""; kept.drop()
+        cancelChip(); word?.reset(); partnerWord?.reset(); undo = null; expectedCaret = -1; pendingCarets.clear(); prefix = ""; kept.drop()
     }
     private fun clearSpaces() { spaceAnchor = null; pickedAnchor = null; fixedAnchor = null; heldAnchor = null; swipeAnchor = null }
 
@@ -519,6 +526,7 @@ internal class KeyboardEngine(
         adaptive?.save(); adaptive?.forget()
         adaptive = adaptiveTouch()
         word?.adaptive = adaptive
+        partnerWord?.adaptive = adaptive
     }
     // What a space, mark or Return tells Adaptive touch about the word it ends, [before] the text still ending in it: the
     // word as typed, or what autocorrect made of it ([fix]). Two words joined teach nothing, and neither does a word the
@@ -541,7 +549,7 @@ internal class KeyboardEngine(
             word?.standIn == false
     }
     /** Labs › Keyboard › Looser fast taps was turned on or off: the next taps read with it, or without it. */
-    fun fastTapsChanged() { fast = fastTaps(); word?.fastTaps = fast }
+    fun fastTapsChanged() { fast = fastTaps(); word?.fastTaps = fast; partnerWord?.fastTaps = fast }
     /** Looser fast taps' saved gain changed (reset in Settings, or its own step): the keys read with [saved] now. */
     fun fastTapsGainChanged(saved: Double) { fast?.retune(saved) }
     // A key went in now: how fast it came after the last one (0 with Looser fast taps off).
@@ -557,27 +565,31 @@ internal class KeyboardEngine(
         val language = typing ?: layout.layoutCode
         val standIn = typing == null
         literalLayout = typing == null && !layout.hasModel
+        val secondary = secondaryTypingLanguage()?.takeIf { !standIn && !literalLayout && it != language }
         val active = word
+        val activePartner = partnerWord
         if (wordField && keepWord && active != null && active.standIn == standIn && active.decoder.model.language == language &&
+            activePartner?.decoder?.model?.language == secondary &&
             active.spatial == feedback.spatial && active.token.isNotEmpty() && wordBeforeCursorMatches(active)) {
             active.addsCapitals = feedback.autoCapitalize
+            activePartner?.addsCapitals = feedback.autoCapitalize
             showPlane(); showSuggestions(active); return
         }
         resetTyping()
-        word = if (wordField && !literalLayout) {
-            try {
-                TypingWord(models.getOrPut(language) { loadDecoder(language).also(::loadPersonal) }, feedback.spatial)
-                    .also {
-                        it.standIn = standIn
-                        it.suggestSwearWords = feedback.suggestSwearWords
-                        it.letterSpaces = feedback.letterSpaces
-                        it.shiftedWords = feedback.shiftedWords
-                        it.addsCapitals = feedback.autoCapitalize
-                        it.adaptive = adaptive
-                        it.fastTaps = fast
-                    }
-            } catch (_: java.io.IOException) { null } // The editor can still type if its assets cannot be read.
-        } else null
+        fun buildWord(lang: String, isStandIn: Boolean): TypingWord? = try {
+            TypingWord(models.getOrPut(lang) { loadDecoder(lang).also(::loadPersonal) }, feedback.spatial)
+                .also {
+                    it.standIn = isStandIn
+                    it.suggestSwearWords = feedback.suggestSwearWords
+                    it.letterSpaces = feedback.letterSpaces
+                    it.shiftedWords = feedback.shiftedWords
+                    it.addsCapitals = feedback.autoCapitalize
+                    it.adaptive = adaptive
+                    it.fastTaps = fast
+                }
+        } catch (_: java.io.IOException) { null }
+        word = if (wordField && !literalLayout) buildWord(language, standIn) else null
+        partnerWord = if (word != null && secondary != null) buildWord(secondary, false) else null
         showPlane()
         showSuggestions(word)
     }
@@ -594,16 +606,33 @@ internal class KeyboardEngine(
             val pause = correctingField && !w.standIn && canEndWord()
             val token = w.token
             val typed = shown(Suggestion(token, Suggestion.Kind.Typed))
-            showWord(token, Suggestion.withEmoji(w.strip(autocorrect = false).map(::shown), emojiFor(w)),
+            val p = partnerWord
+            val earlySlots = if (p != null) {
+                BilingualTyping.mergeStrip(w, p, prefix, autocorrect = false, nearWords = false) { lang, orig, repl ->
+                    feedback.blocked(lang, orig, repl)
+                }
+            } else w.strip(autocorrect = false)
+            val emojiHit = emojiFor(w) ?: p?.let { emojiFor(it) }
+            showWord(token, Suggestion.withEmoji(earlySlots.map(::shown), emojiHit),
                 if (pause) typed else null, early = pause)
             if (!pause) return
             val fixes = feedback.autocorrect
             pendingChip = Runnable {
                 pendingChip = null
-                if (word === w && w.token == token) showWord(token, Suggestion.withEmoji(w.strip(fixes, nearWords = true).map {
-                    if (it.kind == Suggestion.Kind.Fix && feedback.blocked(w.decoder.model.language, token, it.text))
-                        Suggestion(it.text, Suggestion.Kind.Word) else it
-                }.map(::shown), emojiFor(w)), typed)
+                if (word === w && w.token == token) {
+                    val fullSlots = if (p != null && partnerWord === p && p.token == token) {
+                        BilingualTyping.mergeStrip(w, p, prefix, autocorrect = fixes, nearWords = true) { lang, orig, repl ->
+                            feedback.blocked(lang, orig, repl)
+                        }
+                    } else {
+                        w.strip(fixes, nearWords = true).map {
+                            if (it.kind == Suggestion.Kind.Fix && feedback.blocked(w.decoder.model.language, token, it.text))
+                                Suggestion(it.text, Suggestion.Kind.Word) else it
+                        }
+                    }
+                    val fullEmoji = emojiFor(w) ?: p?.let { emojiFor(it) }
+                    showWord(token, Suggestion.withEmoji(fullSlots.map(::shown), fullEmoji), typed)
+                }
             }.also { main?.postDelayed(it, CHIP_PAUSE_MS) ?: it.run() }
             return
         }
@@ -642,10 +671,14 @@ internal class KeyboardEngine(
      * sentence's end with Labs › Keyboard › Keyboard tools between words on too. */
     private fun showPredictions(before: String?) {
         val w = word
+        val p = partnerWord
         showStrip(if (w != null && before != null && !symbols && canEndWord() &&
             !KeyboardTools.showsInEmptyField(feedback.keyboardTools, before) { afterOnce() } &&
-            !KeyboardTools.showsAfterSentence(feedback.keyboardTools && feedback.toolsBetweenWords, before))
-            w.predictions(before, capitalize = capsWanted()).map { shown(Suggestion(it, Suggestion.Kind.Next)) } else emptyList())
+            !KeyboardTools.showsAfterSentence(feedback.keyboardTools && feedback.toolsBetweenWords, before)) {
+            val words = if (p != null) BilingualTyping.mergePredictions(w, p, before, capitalize = capsWanted())
+            else w.predictions(before, capitalize = capsWanted())
+            words.map { shown(Suggestion(it, Suggestion.Kind.Next)) }
+        } else emptyList())
     }
 
     /** A slot as the strip shows it: with Labs › Keyboard › Smart quotes on, a word shows the ’ it
@@ -682,7 +715,16 @@ internal class KeyboardEngine(
     fun likelierLetter(hit: Char, near: Map<Char, Double>, keys: Collection<Char>): Char {
         val w = word ?: return hit
         if (emojiQuery != null || w.standIn || exactField || near.isEmpty() || symbols || shift.locked || !feedback.autocorrect || !target.connected) return hit
-        return w.likelierKey(hit, near, keys)
+        val p = partnerWord ?: return w.likelierKey(hit, near, keys)
+        return when (BilingualTyping.languageLean(prefix, w.decoder.model, p.decoder.model)) {
+            BilingualTyping.Lean.Partner -> p.likelierKey(hit, near, keys)
+            BilingualTyping.Lean.Primary -> w.likelierKey(hit, near, keys)
+            BilingualTyping.Lean.Neutral -> {
+                val primaryPick = w.likelierKey(hit, near, keys)
+                val partnerPick = p.likelierKey(hit, near, keys)
+                if (primaryPick == partnerPick) primaryPick else hit
+            }
+        }
     }
     /** Shift as the keys show it: letters type capitals while it is on or held. */
     val uppercase get() = shift.uppercase
@@ -730,7 +772,7 @@ internal class KeyboardEngine(
         undo = null
         if (w.token.isEmpty()) {
             val b = takeHeldSpace(before())
-            prefix = b.takeLast(40); w.reset(b)
+            prefix = b.takeLast(40); w.reset(b); partnerWord?.reset(b)
             if (!w.startsWord(b) || !canEndWord()) { type(text); return }
         }
         clearSpaces()
@@ -738,8 +780,8 @@ internal class KeyboardEngine(
         val start = if (expectedCaret >= 0) expectedCaret else minOf(selStart, selEnd)
         recordExpectedCaret(if (start >= 0) start + text.length else -1)
         if (commitToTarget(text)) {
-            if (explicit) { w.explicit(text); teacher?.untapped() }
-            else { w.letter(text, x, y, grid, speed); teacher?.typed(text.single(), x, y, grid, aimed) }
+            if (explicit) { w.explicit(text); partnerWord?.explicit(text); teacher?.untapped() }
+            else { w.letter(text, x, y, grid, speed); partnerWord?.letter(text, x, y, grid, speed); teacher?.typed(text.single(), x, y, grid, aimed) }
             showSuggestions(w)
         } else resetTyping()
         inputDone()
@@ -768,7 +810,7 @@ internal class KeyboardEngine(
         edited(); kept.drop(); undo = null
         if (w.token.isEmpty()) {
             b = takeHeldSpace(b)
-            prefix = b.takeLast(40); w.reset(b)
+            prefix = b.takeLast(40); w.reset(b); partnerWord?.reset(b)
         }
         clearSpaces()
         // Longer than the word the keys read: the letter goes in as text, and the word in progress is left as typed.
@@ -789,6 +831,7 @@ internal class KeyboardEngine(
             resetTyping(); return false
         }
         w.hardwareLetter(text)
+        partnerWord?.hardwareLetter(text)
         showSuggestions(w)
         inputDone()
         return true
@@ -802,6 +845,7 @@ internal class KeyboardEngine(
         if (composing && w != null && w.token.isNotEmpty() && !hasSelection()) {
             edited(); kept.drop(); clearSpaces()
             w.pop()
+            partnerWord?.pop()
             if (w.token.isEmpty()) {
                 deleteBeforeTarget(1, codePoints = true)
                 endComposing()
@@ -997,12 +1041,21 @@ internal class KeyboardEngine(
             }
             if (feedback.autocorrect && correctingField && old.isNotEmpty() && wordBeforeCursorMatches(w, b)) {
                 val speed = w.speed
-                val fix = w.finish(' ', point, grid, ::smartWord) { orig, repl -> feedback.blocked(lang, orig, repl) }
-                if (fix != null && replace(fix.original, fix.replacement + " ")) {
+                val p = partnerWord
+                val finished = if (p != null && p.token == old) {
+                    BilingualTyping.finish(w, p, prefix, ' ', point, grid, ::smartWord) { l, orig, repl ->
+                        feedback.blocked(l, orig, repl)
+                    }
+                } else {
+                    w.finish(' ', point, grid, ::smartWord) { orig, repl -> feedback.blocked(lang, orig, repl) }
+                        ?.let { lang to it }
+                }
+                if (finished != null && replace(finished.second.original, finished.second.replacement + " ")) {
+                    val (fixLang, fix) = finished
                     cancelChip()
-                    undo = Undo(lang, fix.original, fix.replacement, speed)
+                    undo = Undo(fixLang, fix.original, fix.replacement, speed)
                     if (expectedCaret >= 0) recordExpectedCaret(expectedCaret + fix.replacement.length + 1 - fix.original.length)
-                    teachEnd(b, fix); w.reset()
+                    teachEnd(b, fix); w.reset(); partnerWord?.reset()
                     afterSpace(now, advanceBefore(b, fix.original.length, fix.replacement + " "))
                     if (feedback.marksTakeFixSpace) fixedAnchor = spaceAnchor
                     if (feedback.keyboardTools) surface?.toolsChanged()
@@ -1039,6 +1092,7 @@ internal class KeyboardEngine(
             recordExpectedCaret(if (start >= 0) start + str.length else -1)
             if (commitToTarget(str)) {
                 w.apostrophe(str)
+                partnerWord?.apostrophe(str)
                 teacher?.untapped()
                 showSuggestions(w)
             } else resetTyping()
@@ -1093,13 +1147,22 @@ internal class KeyboardEngine(
             if (feedback.autocorrect && correctingField && w.token.isNotEmpty() && wordBeforeCursorMatches(w, text)) {
                 val lang = w.decoder.model.language
                 val speed = w.speed
-                val fix = w.finish(value[0], commit = ::smartWord) { orig, repl -> feedback.blocked(lang, orig, repl) }
-                if (fix != null && replace(fix.original, fix.replacement + value)) {
+                val p = partnerWord
+                val finished = if (p != null && p.token == w.token) {
+                    BilingualTyping.finish(w, p, prefix, value[0], commit = ::smartWord) { l, orig, repl ->
+                        feedback.blocked(l, orig, repl)
+                    }
+                } else {
+                    w.finish(value[0], commit = ::smartWord) { orig, repl -> feedback.blocked(lang, orig, repl) }
+                        ?.let { lang to it }
+                }
+                if (finished != null && replace(finished.second.original, finished.second.replacement + value)) {
+                    val (fixLang, fix) = finished
                     cancelChip()
                     val caretBase = if (expectedCaret >= 0) expectedCaret else selStart
                     teachEnd(text, fix)
-                    w.reset()
-                    undo = Undo(lang, fix.original, fix.replacement, speed, trailing = value)
+                    w.reset(); partnerWord?.reset()
+                    undo = Undo(fixLang, fix.original, fix.replacement, speed, trailing = value)
                     if (caretBase >= 0) recordExpectedCaret(caretBase + fix.replacement.length + value.length - fix.original.length)
                     showPredictions(advanceBefore(text, fix.original.length, fix.replacement + value))
                     if (feedback.keyboardTools) surface?.toolsChanged()
@@ -1152,7 +1215,7 @@ internal class KeyboardEngine(
             val cluster = if (track || secure) 1 else DeleteSlide.lastCharacter(b.takeLast(32))
             // Drop the letter before the editor does: an editor in Hex's own process reports the new
             // selection during the delete call, and that report must find the word already shorter.
-            if (track) { w!!.pop(); if (expectedCaret >= 0) recordExpectedCaret(expectedCaret - 1) }
+            if (track) { w!!.pop(); partnerWord?.pop(); if (expectedCaret >= 0) recordExpectedCaret(expectedCaret - 1) }
             if (!(if (cluster > 1) deleteBeforeTarget(cluster) else deleteBeforeTarget(1, codePoints = true))) {
                 target.sendKey(KeyEvent.KEYCODE_DEL)
             }
@@ -1325,7 +1388,7 @@ internal class KeyboardEngine(
         tuner?.undone(last.original, last.replacement, last.speed)
         val typed = last.original.substringAfterLast(' ')
         val after = advanceBefore(b, last.committed.length, last.original)
-        prefix = after.dropLast(typed.length).takeLast(40); word?.restored(typed, prefix)
+        prefix = after.dropLast(typed.length).takeLast(40); word?.restored(typed, prefix); partnerWord?.restored(typed, prefix)
         // Labs › Keyboard › Learn new words: kept only once the word ends unchanged ([learnKept]); one of two words a
         // missed space joined is not a word the person kept.
         kept.undone(last.original, typed, last.language, prefix, after)
@@ -1364,8 +1427,16 @@ internal class KeyboardEngine(
 
     // MARK: Swipe typing (Keyboard › Swipe typing; SwipeTyping.kt and KeyPlaneView)
 
-    /** What a swipe here is read with: the layout's reader and the word before. */
-    class SwipeContext(val reader: SwipeReader, val previous: String?)
+    /** What a swipe here is read with: the layout's reader, optional bilingual partner reader, lean, and the word before. */
+    class SwipeContext(
+        val reader: SwipeReader,
+        val previous: String?,
+        val partner: SwipeReader? = null,
+        val lean: BilingualTyping.Lean = BilingualTyping.Lean.Neutral,
+    ) {
+        fun decodeRanked(xs: DoubleArray, ys: DoubleArray, times: DoubleArray?, count: Int, grid: KeyGrid, limit: Int): List<String> =
+            BilingualTyping.decodeSwipe(reader, partner, lean, xs, ys, times, count, grid, previous, limit)
+    }
 
     /** Whether a letter touch may become a swipe now: the setting on, on the letters page of a word field
      * (not a password, email address or number, where Hex reads no words), with its typing model loaded and not
@@ -1389,10 +1460,13 @@ internal class KeyboardEngine(
         if (dictated != null) offerUndo(null)
         continuation.clear(); cancelChip(); forgetSwipe(); adaptive?.forget()
         val reader = w.decoder.swipe.also { it.prepare(feedback.suggestSwearWords) }
+        val partner = partnerWord?.decoder?.swipe?.also { it.prepare(feedback.suggestSwearWords) }
         swiping = true
         showStrip(emptyList())
         val b = before()
-        return SwipeContext(reader, TypingWord.previousWord(if (SwipeText.needsSpace(b)) "$b " else b).takeIf { it.isNotEmpty() })
+        val lean = partnerWord?.let { BilingualTyping.languageLean(b, w.decoder.model, it.decoder.model) }
+            ?: BilingualTyping.Lean.Neutral
+        return SwipeContext(reader, TypingWord.previousWord(if (SwipeText.needsSpace(b)) "$b " else b).takeIf { it.isNotEmpty() }, partner, lean)
     }
 
     /** The swipe under way reads as [readings] so far, best first: the strip shows the first, as it would go in. */
@@ -1449,7 +1523,14 @@ internal class KeyboardEngine(
      * internal capitals ("iPhone", "ChatGPT"), else as the word list writes it mid-sentence. */
     private fun swipeCased(reading: String, capital: Boolean, beforeText: String = before()): String {
         if (shift.locked) return reading.uppercase(java.util.Locale.ROOT)
-        val shown = word?.swiped(reading, TypingWord.previousWord(beforeText).takeIf { it.isNotEmpty() }) ?: reading
+        val prev = TypingWord.previousWord(beforeText).takeIf { it.isNotEmpty() }
+        val w = word
+        val p = partnerWord
+        val owner = when {
+            p != null && w != null && !w.knows(reading) && p.knows(reading) -> p
+            else -> w
+        }
+        val shown = owner?.swiped(reading, prev) ?: reading
         return if (capital && shown.drop(1).none { it.isUpperCase() })
             shown.replaceFirstChar { it.uppercase(java.util.Locale.ROOT) }
         else shown

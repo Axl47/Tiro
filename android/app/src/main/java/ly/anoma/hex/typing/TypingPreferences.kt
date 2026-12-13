@@ -19,6 +19,11 @@ internal class TypingPreferences(private val prefs: SharedPreferences) {
     var layout: Spoken?
         get() = Spoken.matching(prefs.getString("layout", null))
         set(value) { prefs.edit().putString("layout", value?.layoutCode).apply() }
+    /** Settings › Keyboard › Second typing language: optional bilingual partner model scored alongside
+     * the primary layout's model (e.g. Español layout with ñ + English partner). */
+    var secondLanguage: Spoken?
+        get() = Spoken.matching(prefs.getString(SECOND_LANGUAGE, null))?.takeIf { it.hasModel }
+        set(value) { prefs.edit().putString(SECOND_LANGUAGE, value?.takeIf { it.hasModel }?.layoutCode).apply() }
     /** Settings › Keyboard › Auto-capitalisation: shift comes on where the field asks for a capital. On by default. */
     var autoCapitalize: Boolean
         get() = prefs.getBoolean("autoCapitalize", true)
@@ -315,6 +320,7 @@ internal class TypingPreferences(private val prefs: SharedPreferences) {
         prefs.edit().putInt(key, (prefs.getInt(key, 0) + 1).coerceAtMost(2)).apply()
     }
     companion object {
+        const val SECOND_LANGUAGE = "secondLanguage"
         const val SUGGEST_SWEAR_WORDS = "suggestSwearWords"
         const val NUMBER_ROW = "numberRow"
         const val LOCAL_CURRENCY = "localCurrency"

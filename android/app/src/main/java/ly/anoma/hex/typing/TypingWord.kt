@@ -595,6 +595,16 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
         model.index(it) >= 0 || model.known(it) || it in shorthand || (decoder.personal?.index(it) ?: -1) >= 0
     }
 
+    /** The spatial decoder's reading cost for [candidate], or its unigram cost as fallback (for bilingual comparison). */
+    internal fun candidateCost(candidate: String): Double {
+        val lower = lookup(candidate.lowercase(Locale.ROOT))
+        if (spatial && taps.isNotEmpty() && !literalOnly && !protected()) {
+            decision().readings.firstOrNull { it.text.equals(lower, ignoreCase = true) }?.let { return it.cost }
+        }
+        val idx = model.index(lower)
+        return if (idx >= 0) model.unigramCost(idx) else 25.0
+    }
+
     // Keeps the word this space finished for the next word's revision or join. After a split or a
     // join it reads other letters than were typed: kept as it reads, without taps.
     private fun remember(result: Correction?, space: KeyPoint?, grid: KeyGrid?) {

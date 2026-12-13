@@ -140,10 +140,13 @@ internal class MicCapture(
     private val insert: (String, String, SpeechOptions, Int) -> Unit,
     /** Speech began in a recording started with a [SpeechEnd] (Labs › Dictation › Speech recognizer for apps). */
     private val speaking: () -> Unit = {},
+    /** Send audio directly (without transcribing): trimmed 16 kHz PCM samples, sample count, and field number. */
+    private val onAudio: ((ShortArray, Int, Int) -> Unit)? = null,
 ) {
     private class Ticket(val options: SpeechOptions, val field: Int, val end: SpeechEnd?, val audio: Context?) {
         val job = jobs.incrementAndGet()
         @Volatile var finish = false
+        @Volatile var sendAudio = false
         @Volatile var cancelled = false
         /** The keyboard's field went away: its notes aren't shown in the next one. */
         var left = false
@@ -221,6 +224,15 @@ internal class MicCapture(
         if (ticket.tickAt == 0L) ticket.tickAt = System.nanoTime()
         ticket.finish = true
         publish(SpeechPhase.Transcribing)
+    }
+
+    /** Audio-attach button in the dictation strip: stop recording and deliver the captured PCM audio directly
+     * without running speech-to-text. */
+    fun finishAsAudio() {
+        val ticket = active ?: return
+        if (ticket.tickAt == 0L) ticket.tickAt = System.nanoTime()
+        ticket.sendAudio = true
+        ticket.finish = true
     }
 
     /** The ✕: discards the dictation recording now, else the ones still transcribing. Earlier
@@ -366,7 +378,8 @@ internal class MicCapture(
         val block = rate / 25
         val minBuffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         check(minBuffer > 0)
-        val pcm = ShortArray(rate * 60)
+        val maxSamples = rate * 300
+        var pcm = ShortArray(rate * 60)
         val audioManager = context.getSystemService(AudioManager::class.java)
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(AudioAttributes.Builder()
@@ -426,7 +439,10 @@ internal class MicCapture(
                 }
             }
             var emptyReads = 0
-            while (!ticket.finish && !ticket.cancelled && !silenced && count < pcm.size) {
+            while (!ticket.finish && !ticket.cancelled && !silenced && count < maxSamples) {
+                if (count + block > pcm.size && pcm.size < maxSamples) {
+                    pcm = pcm.copyOf(minOf(pcm.size * 2, maxSamples))
+                }
                 val n = record.read(pcm, count, minOf(block, pcm.size - count), AudioRecord.READ_BLOCKING)
                 if (n == 0) {
                     if (++emptyReads <= 10) continue
@@ -497,9 +513,20 @@ internal class MicCapture(
         // Whisper hears the speech and its margins, at least 1.1 s (zeros after it, as before).
         val kept = span.last + 1 - span.first
         ticket.kept = kept
+        if (ticket.sendAudio && onAudio != null) {
+            val clip = pcm.copyOfRange(span.first, span.last + 1)
+            main.post {
+                if (active === ticket) active = null
+                if (!ticket.cancelled) {
+                    publish(current())
+                    onAudio.invoke(clip, kept, ticket.field)
+                } else publish(current())
+            }
+            return
+        }
         val padded = maxOf(kept, rate + rate / 10)
         val trimmed = ShortArray(padded)
         pcm.copyInto(trimmed, 0, span.first, span.last + 1)
-        transcribe(ticket, trimmed, padded, if (count == pcm.size) "Stopped at 1 minute" else null)
+        transcribe(ticket, trimmed, padded, if (count == maxSamples) "Stopped at 5 minutes" else null)
     }
 }

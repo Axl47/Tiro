@@ -63,7 +63,7 @@ import ly.anoma.hex.words.WordsStore
 private enum class Page(val title: Int) {
     Home(R.string.app_name), Dictation(R.string.settings_dictation), Keyboard(R.string.settings_keyboard), Privacy(R.string.settings_privacy),
     Labs(R.string.settings_labs),
-    Language(R.string.settings_dictation_language), Layout(R.string.settings_keyboard_layout), Height(R.string.settings_keyboard_height),
+    Language(R.string.settings_dictation_language), Layout(R.string.settings_keyboard_layout), SecondLanguage(R.string.settings_second_language), Height(R.string.settings_keyboard_height),
     Styles(R.string.settings_style),
     Policy(R.string.settings_privacy_policy), Licences(R.string.settings_licences), Licence(R.string.settings_licences),
     Feedback(R.string.feedback_send_feedback), Diagnostics(R.string.diagnostics),
@@ -72,7 +72,7 @@ private enum class Page(val title: Int) {
     val parent get() = when (this) {
         Diagnostics, KeyColors, HoldDelays, Holds, Sounds -> Labs
         Language, Styles, Replacements, WordsFile -> Dictation
-        Layout, Height -> Keyboard
+        Layout, SecondLanguage, Height -> Keyboard
         Policy, Licences -> Privacy
         Licence -> Licences
         else -> Home
@@ -163,6 +163,7 @@ internal fun HexSettings(setup: Setup, speech: SpeechPreferences, typing: Typing
     val listening = selectedLanguage == null && automaticChoices.size > 1
     val languageList = automaticChoices.joinToString(stringResource(R.string.language_list_separator)) { it.label }
     val selectedLayout = remember(revision) { typing.layout?.takeIf { !it.labs || (it == Spoken.Arabic && typing.arabicLayout) } }
+    val selectedSecondLanguage = remember(revision) { typing.secondLanguage }
     val height = remember(revision) { typing.height }
     val style = remember(revision) { speech.style }
     val translate = remember(revision) { speech.translation }
@@ -445,6 +446,9 @@ internal fun HexSettings(setup: Setup, speech: SpeechPreferences, typing: Typing
                             Entry(stringResource(R.string.settings_keyboard_layout),
                                 if (selectedLayout == null) stringResource(R.string.settings_layout_follows, automatic.label) else null,
                                 selectedLayout?.label ?: stringResource(R.string.settings_automatic), { open(Page.Layout) })
+                            Rule(); Entry(stringResource(R.string.settings_second_language),
+                                stringResource(R.string.settings_second_language_detail),
+                                selectedSecondLanguage?.label ?: stringResource(R.string.settings_second_language_off), { open(Page.SecondLanguage) })
                             Rule(); Entry(stringResource(R.string.settings_keyboard_height), value = stringResource(height.label), action = { open(Page.Height) })
                             Rule(); Toggle(stringResource(R.string.settings_auto_capitalisation), stringResource(R.string.settings_auto_capitalisation_detail),
                                 autoCapitalize) { typing.autoCapitalize = it }
@@ -866,6 +870,16 @@ internal fun HexSettings(setup: Setup, speech: SpeechPreferences, typing: Typing
                         Style.entries.forEachIndexed { i, it ->
                             if (i != 0) Rule()
                             Entry(stringResource(it.label), value = if (it == style) "✓" else "", action = { speech.style = it; open(Page.Dictation) })
+                        }
+                    }
+                    Page.SecondLanguage -> Card {
+                        val primaryCode = (selectedLayout ?: automatic.layout ?: Spoken.English).layoutCode
+                        val choices = listOf<Spoken?>(null) + Spoken.entries.filter { it.hasModel && it.layoutCode != primaryCode }
+                        choices.forEachIndexed { i, lang ->
+                            if (i != 0) Rule()
+                            Entry(lang?.label ?: stringResource(R.string.settings_second_language_off),
+                                value = if (lang == selectedSecondLanguage) "✓" else "",
+                                action = { typing.secondLanguage = lang; open(Page.Keyboard) })
                         }
                     }
                     Page.Language, Page.Layout -> Card {

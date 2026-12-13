@@ -2,4 +2,5 @@
 <!-- Only the exported words file's folder is ever shared (Settings › Custom vocabulary › Words file › Share…). -->
 <paths>
     <cache-path name="words" path="words-out/" />
+    <cache-path name="audio" path="audio-out/" />
 </paths>

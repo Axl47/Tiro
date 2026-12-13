@@ -45,6 +45,7 @@ import ly.anoma.hex.diagnostics.Diagnostics
 import ly.anoma.hex.speech.LOW_MEMORY_NOTE
 import ly.anoma.hex.speech.MIC_MUTED_NOTE
 import ly.anoma.hex.speech.LocalSpeech
+import ly.anoma.hex.speech.DictationAudio
 import ly.anoma.hex.speech.DictationFixStore
 import ly.anoma.hex.speech.DictationPlace
 import ly.anoma.hex.speech.MicCapture
@@ -77,7 +78,7 @@ internal fun Context.speechNote(note: String?) = when (note) {
     "No speech heard" -> getString(R.string.keyboard_note_no_speech)
     MIC_MUTED_NOTE -> getString(R.string.keyboard_note_mic_muted)
     "Speech model unavailable" -> getString(R.string.keyboard_note_model)
-    "Stopped at 1 minute" -> getString(R.string.keyboard_note_minute)
+    "Stopped at 1 minute", "Stopped at 5 minutes" -> getString(R.string.keyboard_note_minute)
     LOW_MEMORY_NOTE -> getString(R.string.keyboard_note_low_memory)
     else -> note
 }
@@ -131,6 +132,10 @@ class HexKeyboard : InputMethodService() {
      * العربية reads like Русский: no model of its own, and nothing English in its place. */
     internal val typingLanguage get() = typingLayout(feedback.layout?.takeIf { !it.labs || feedback.arabicLayout },
         preferences.spoken)?.layoutCode
+    /** Optional second typing model (Settings › Keyboard › Second typing language) for bilingual typing
+     * on one layout (e.g. Español keys with ñ + English partner). Null when off or same as primary. */
+    internal val secondaryTypingLanguage: String?
+        get() = feedback.secondLanguage?.takeIf { it.hasModel }?.layoutCode?.takeIf { it != typingLanguage }
     // Android's personal dictionary is read off the main thread, and again whenever it changes.
     private val words = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue(),
         { Thread(it, "Hex personal words") }, ThreadPoolExecutor.DiscardPolicy())
@@ -152,7 +157,8 @@ class HexKeyboard : InputMethodService() {
             adaptiveTouch = { if (feedback.adaptiveTouch) AdaptiveTouchStore.get(this) else null },
             fastTaps = { if (feedback.fastTaps) FastTaps(feedback.fastTapsGain) { feedback.fastTapsGain = it } else null },
             swipeUnavailable = ::swipeUnavailable,
-            learnWord = ::learnWord)
+            learnWord = ::learnWord,
+            secondaryTypingLanguage = { secondaryTypingLanguage })
     }
     /** Labs › Keyboard › Emoji search's index, read the first time a search opens. */
     internal val emojiSearchIndex by lazy { EmojiSearchIndex(assets, words) }
@@ -164,7 +170,7 @@ class HexKeyboard : InputMethodService() {
         if (key == TypingPreferences.COMPACT_GERMAN) engine.compactGermanChanged()
         if (key == TypingPreferences.HUNGARIAN_QWERTY) engine.hungarianQwertyChanged()
         // Labs › Keyboard › Arabic layout: turning it on or off draws العربية's keys, or the layout it falls back to.
-        if (key == TypingPreferences.ARABIC_LAYOUT) engine.configureTyping()
+        if (key == TypingPreferences.ARABIC_LAYOUT || key == TypingPreferences.SECOND_LANGUAGE) engine.configureTyping()
         if (key == TypingPreferences.LOCAL_CURRENCY) engine.localCurrencyChanged()
         if (key == TypingPreferences.EMOJI_SUGGESTIONS) engine.emojiSuggestionsChanged()
         if (key == TypingPreferences.KEYBOARD_TOOLS) { engine.keyboardToolsChanged(); watchClipboard() }
@@ -268,7 +274,7 @@ class HexKeyboard : InputMethodService() {
         getSharedPreferences("typing", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(typingChanged)
         contentResolver.registerContentObserver(UserDictionary.Words.CONTENT_URI, true, dictionaryChanged)
         capture = MicCapture(applicationContext, LocalSpeech(applicationContext), DictationPlace.Keyboard, update = ::showStatus, meter = ::showLevel,
-            insert = ::commitSpeech)
+            insert = ::commitSpeech, onAudio = ::commitAudio)
         // The lab off is the keyboard it always was: never touch the system's subtype list for it.
         if (feedback.voiceOnly) VoiceOnly.setEnabled(this, true)
         collapsed = opensCollapsed()
@@ -607,6 +613,9 @@ class HexKeyboard : InputMethodService() {
     internal fun finishSpeech() {
         if (capture.phase == SpeechPhase.Listening || capture.phase == SpeechPhase.Opening) capture.finish()
     }
+    internal fun finishSpeechAsAudio() {
+        if (capture.phase == SpeechPhase.Listening || capture.phase == SpeechPhase.Opening) capture.finishAsAudio()
+    }
     internal fun cancelSpeech() = capture.cancelLatest()
 
     /** The bar records as it appears, with [beginSpeech]'s guards: a field or microphone that can't dictate
@@ -699,6 +708,49 @@ class HexKeyboard : InputMethodService() {
     private fun showLevel(level: Float) {
         bar?.setLevel(level); view?.setLevel(level)
     }
+    /** Encodes a captured recording as a WAV file and attaches it to the active app (via IME `commitContent`
+     * if supported, otherwise clipboard URI + tap-to-share strip notice). */
+    private fun commitAudio(pcm: ShortArray, count: Int, spokenIn: Int) {
+        words.execute {
+            val uri = runCatching { DictationAudio.writeCacheWav(applicationContext, pcm, count) }.getOrNull()
+            main.post {
+                if (uri == null) {
+                    view?.notice(StripNotice(getString(R.string.keyboard_note_audio_failed),
+                        getString(R.string.keyboard_note_dismiss), tap = {}, dismiss = {}))
+                    return@post
+                }
+                val result = DictationAudio.deliver(this, currentInputConnection, currentInputEditorInfo, uri)
+                val note = when (result) {
+                    is DictationAudio.Result.Committed -> StripNotice(
+                        getString(R.string.keyboard_note_audio_attached),
+                        getString(R.string.keyboard_note_dismiss),
+                        tap = {}, dismiss = {},
+                    )
+                    is DictationAudio.Result.Copied -> StripNotice(
+                        getString(R.string.keyboard_note_audio_copied),
+                        getString(R.string.keyboard_note_dismiss),
+                        tap = {
+                            runCatching {
+                                startActivity(DictationAudio.shareIntent(result.uri, getString(R.string.keyboard_share_audio)))
+                            }
+                        },
+                        dismiss = {},
+                    )
+                    DictationAudio.Result.Failed -> StripNotice(
+                        getString(R.string.keyboard_note_audio_failed),
+                        getString(R.string.keyboard_note_dismiss),
+                        tap = {}, dismiss = {},
+                    )
+                }
+                view?.notice(note)
+                if (result is DictationAudio.Result.Committed) {
+                    main.postDelayed({ if (view?.shownNotice === note) view?.notice(null) }, LEARNED_NOTICE_MS)
+                }
+                leaveVoiceOnly()
+            }
+        }
+    }
+
     /** A dictation's text, for the field it was spoken in ([spokenIn]): typed there even with the keyboard hidden, or
      * dropped when that field is gone. */
     private fun commitSpeech(text: String, heard: String, options: SpeechOptions, spokenIn: Int) {

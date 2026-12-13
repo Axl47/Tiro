@@ -640,19 +640,21 @@ internal class SwipeReader(private val spatial: SpatialDecoder) {
      * the model's lowercase list holds names ("kent", "ut") a loose swipe of a common word could read as, and they
      * would go in capitalised mid-sentence. Common ones ("john", "york") and your own words cost nothing more, and nor
      * does any in English, whose model holds SCOWL's names at their own counts (benchmark/typing/README.md › Swipe typing). */
-    fun ranked(candidates: List<SwipeDecoder.Candidate>): List<String> {
-        fun rareName(text: String): Boolean {
-            // German's capitals list marks its nouns, not names, and English's names are words at their own counts.
-            if (model.language == "de" || model.language == "en") return false
-            if (text != text.lowercase() || text.length < 2 || (model.capitals?.percent(text) ?: -1) < 95) return false
-            if (spatial.personal?.owns(text) == true) return false
-            val i = model.index(text)
-            return i < 0 || model.unigramCost(i) > COMMON_NAME_COST
-        }
-        return candidates.withIndex().sortedWith(compareBy<IndexedValue<SwipeDecoder.Candidate>> {
-            it.value.cost + if (rareName(it.value.text)) NAME_COST else 0.0
-        }.thenBy { it.index }).map { it.value.text }
+    /** [c]'s cost plus [NAME_COST] when it is a rare capitalized name or abbreviation in this language. */
+    internal fun scoredCost(c: SwipeDecoder.Candidate): Double {
+        val text = c.text
+        val rare = model.language != "de" && model.language != "en" &&
+            text == text.lowercase() && text.length >= 2 &&
+            (model.capitals?.percent(text) ?: -1) >= 95 &&
+            spatial.personal?.owns(text) != true &&
+            model.index(text).let { it < 0 || model.unigramCost(it) > COMMON_NAME_COST }
+        return c.cost + if (rare) NAME_COST else 0.0
     }
+
+    fun ranked(candidates: List<SwipeDecoder.Candidate>): List<String> =
+        candidates.withIndex().sortedWith(compareBy<IndexedValue<SwipeDecoder.Candidate>> {
+            scoredCost(it.value)
+        }.thenBy { it.index }).map { it.value.text }
 
     companion object {
         const val NAME_COST = 4.0

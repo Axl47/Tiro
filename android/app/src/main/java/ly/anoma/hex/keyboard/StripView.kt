@@ -53,6 +53,7 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
     private val hexWidth = px(KeyboardMetrics.HEX_KEY)
     private val pill = px(KeyboardMetrics.PILL)
     private val cancelWidth = dp(40)
+    private val audioWidth = dp(40)
 
     private val idleRow = LinearLayout(context)
     private val statusText = TextView(context)
@@ -103,6 +104,7 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
 
     private val well = FrameLayout(context)
     private val scope = DotScopeView(context)
+    private val audioKey = FrameLayout(context)
     private val cancelKey = FrameLayout(context)
     private val hexKey = FrameLayout(context)
     private val hexFace = View(context)
@@ -251,6 +253,15 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
         scope.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         addView(well, LayoutParams(-1, pill, Gravity.CENTER_VERTICAL))
 
+        audioKey.apply {
+            contentDescription = context.getString(R.string.keyboard_send_audio); isFocusable = true
+            setOnClickListener { ime.finishSpeechAsAudio() }
+            addView(View(context).apply { isDuplicateParentStateEnabled = true; background = pressable(color(R.color.modifier)) },
+                LayoutParams(pill, pill, Gravity.CENTER))
+            addView(icon(R.drawable.ic_send_audio), LayoutParams(dp(19), dp(19), Gravity.CENTER))
+        }
+        addView(audioKey, LayoutParams(audioWidth, -1))
+
         cancelKey.apply {
             contentDescription = context.getString(R.string.keyboard_cancel_dictation); isFocusable = true
             setOnClickListener { ime.cancelSpeech() }
@@ -292,7 +303,8 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
         }
         idleRow.layoutParams = (idleRow.layoutParams as LayoutParams).ends(side + hexWidth, side)
         well.layoutParams = (well.layoutParams as LayoutParams).ends(
-            side + hexWidth + cancelWidth - (cancelWidth - pill) / 2 + dp(6), side + px(KeyboardMetrics.GAP / 2))
+            side + hexWidth + cancelWidth + audioWidth - (audioWidth - pill) / 2 + dp(6), side + px(KeyboardMetrics.GAP / 2))
+        audioKey.layoutParams = (audioKey.layoutParams as LayoutParams).apply { gravity = edge }.ends(side + hexWidth + cancelWidth, 0)
         cancelKey.layoutParams = (cancelKey.layoutParams as LayoutParams).apply { gravity = edge }.ends(side + hexWidth, 0)
         hexKey.layoutParams = (hexKey.layoutParams as LayoutParams).apply { gravity = edge }.ends(side, 0)
     }
@@ -522,6 +534,7 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
         if (idle != wasIdle) showIdle(idle)
         spinner.visibility = if (processing) VISIBLE else GONE
         check.visibility = if (!idle && !processing) VISIBLE else GONE
+        audioKey.visibility = if (!idle && !processing) VISIBLE else GONE
         hexKey.contentDescription = context.getString(when {
             idle -> R.string.keyboard_hex
             processing -> R.string.keyboard_transcribing
@@ -542,11 +555,13 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
         reveal?.cancel(); reveal = null
         idleRow.visibility = if (idle) VISIBLE else GONE
         well.visibility = if (idle) GONE else VISIBLE
+        audioKey.visibility = if (idle) GONE else VISIBLE
         cancelKey.visibility = if (idle) GONE else VISIBLE
         mark.visibility = if (idle) VISIBLE else GONE
         hexFace.background = if (idle) pressable(android.graphics.Color.TRANSPARENT) else pressable(key)
         well.clipBounds = null
         if (idle || !ValueAnimator.areAnimatorsEnabled()) return
+        audioKey.alpha = 0f
         cancelKey.alpha = 0f
         reveal = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 240; interpolator = DecelerateInterpolator()
@@ -555,11 +570,12 @@ internal class StripView(context: Context, private val ime: HexKeyboard, private
                 val w = well.width
                 if (w > 0) well.clipBounds = if (hexKeyLeft) Rect(0, 0, (w * f).roundToInt(), well.height)
                     else Rect((w * (1 - f)).roundToInt(), 0, w, well.height)
+                audioKey.alpha = f
                 cancelKey.alpha = f
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (reveal === animation) { well.clipBounds = null; cancelKey.alpha = 1f; reveal = null }
+                    if (reveal === animation) { well.clipBounds = null; audioKey.alpha = 1f; cancelKey.alpha = 1f; reveal = null }
                 }
             })
             start()
