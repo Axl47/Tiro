@@ -1,16 +1,50 @@
-//! Labs › Remove filler words: the hesitations a model writes down
-//! verbatim ("um", "umm", "uh", "uhh", "erm", "er", "ah") leave a dictation,
-//! with no model involved. A filler matches as a whole word, lowercase or
-//! with only its first letter capitalised, so "umbrella", "ahead", "error",
-//! "Uhura", "uh-huh", and "ER" stay as they are. The comma or ellipsis that
-//! comes with a filler goes with it, the spaces around it close up, and a
-//! capitalised filler that started a sentence hands its capital to the next
-//! word. Line breaks are kept.
+//! Labs › Remove filler words: the English hesitations a model writes down
+//! verbatim ("um", "umm", "uh", "uhh", "erm", "er", "ah") leave an English
+//! dictation, with no model involved. A filler matches as a whole word,
+//! lowercase or with only its first letter capitalised, so "umbrella",
+//! "ahead", "error", "Uhura", "uh-huh", and "ER" stay as they are. The comma
+//! or ellipsis that comes with a filler goes with it, the spaces around it
+//! close up, and a capitalised filler that started a sentence hands its
+//! capital to the next word. Line breaks are kept.
 
 const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "erm", "er", "ah"];
 
+/// Whether a dictation in `language` loses its fillers. Only English does:
+/// "er" and "um" are ordinary German and Portuguese words, so "auto" and
+/// every other language keep their transcripts as heard.
+pub fn applies_to(language: &str) -> bool {
+    language == "en"
+}
+
+/// `transcript` without its filler words when the Labs switch is `enabled`
+/// and the dictation is English; `None` leaves the caller's text untouched.
+pub fn strip_if(transcript: &str, language: &str, enabled: bool) -> Option<String> {
+    (enabled && applies_to(language)).then(|| apply(transcript))
+}
+
 /// `transcript` without its filler words.
 pub fn apply(transcript: &str) -> String {
+    apply_matching(transcript, is_english_filler)
+}
+
+/// Whether `word` is one of the English fillers, lowercase or with only its
+/// first letter capitalised.
+fn is_english_filler(word: &[char]) -> bool {
+    FILLERS.iter().any(|filler| {
+        word.len() == filler.len()
+            && word
+                .iter()
+                .zip(filler.chars())
+                .enumerate()
+                .all(|(number, (&c, expected))| {
+                    c == expected || (number == 0 && c == expected.to_ascii_uppercase())
+                })
+    })
+}
+
+/// `transcript` without the whole words `is_filler` accepts, closing up the
+/// commas, spaces, and capitals around each the way [apply] does.
+pub(crate) fn apply_matching(transcript: &str, is_filler: impl Fn(&[char]) -> bool) -> String {
     let chars: Vec<char> = transcript.chars().collect();
     let mut out = String::with_capacity(transcript.len());
     // A filler was just removed: the next text decides the spacing.
@@ -18,7 +52,7 @@ pub fn apply(transcript: &str) -> String {
     let mut capitalize = false;
     let mut index = 0;
     while index < chars.len() {
-        if let Some(end) = filler_at(&chars, index) {
+        if let Some(end) = filler_at(&chars, index, &is_filler) {
             trim_end(&mut out, &[]);
             if !removed {
                 capitalize = chars[index].is_uppercase() && sentence_start(&out);
@@ -75,29 +109,21 @@ fn joins_word(c: char) -> bool {
 }
 
 /// Where the filler starting at `start` ends, if one does.
-fn filler_at(chars: &[char], start: usize) -> Option<usize> {
+fn filler_at(chars: &[char], start: usize, is_filler: impl Fn(&[char]) -> bool) -> Option<usize> {
     if start > 0 && joins_word(chars[start - 1]) {
         return None;
     }
-    FILLERS.iter().find_map(|word| {
-        let end = start + word.len();
-        let candidate = chars.get(start..end)?;
-        let matches =
-            candidate
-                .iter()
-                .zip(word.chars())
-                .enumerate()
-                .all(|(number, (&c, expected))| {
-                    c == expected || (number == 0 && c == expected.to_ascii_uppercase())
-                });
-        let ends = chars.get(end).is_none_or(|&next| !joins_word(next));
-        // "er.rs" is a file; "um." ends a sentence.
-        let file_name = chars.get(end) == Some(&'.')
-            && chars
-                .get(end + 1)
-                .is_some_and(|next| next.is_alphanumeric());
-        (matches && ends && !file_name).then_some(end)
-    })
+    let length = chars[start..]
+        .iter()
+        .take_while(|&&c| joins_word(c))
+        .count();
+    let end = start + length;
+    // "er.rs" is a file; "um." ends a sentence.
+    let file_name = chars.get(end) == Some(&'.')
+        && chars
+            .get(end + 1)
+            .is_some_and(|next| next.is_alphanumeric());
+    (length > 0 && !file_name && is_filler(&chars[start..end])).then_some(end)
 }
 
 /// Where the text continues after a filler ending at `end`, past its own
@@ -154,7 +180,36 @@ fn needs_space(out: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::apply;
+    use super::{applies_to, apply, strip_if};
+
+    #[test]
+    fn only_english_dictations_apply_the_filter() {
+        assert!(applies_to("en"));
+        for language in ["de", "pt", "auto", ""] {
+            assert!(!applies_to(language), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn enabled_english_dictations_strip_their_fillers() {
+        assert_eq!(
+            strip_if("Um, please send the draft.", "en", true).as_deref(),
+            Some("Please send the draft.")
+        );
+    }
+
+    #[test]
+    fn every_other_language_or_a_disabled_switch_keeps_the_words() {
+        for (transcript, language) in [
+            ("Er kommt um acht Uhr.", "de"),
+            ("Eu quero um café.", "pt"),
+            ("Um, please send the draft.", "auto"),
+            ("Um, please send the draft.", ""),
+        ] {
+            assert_eq!(strip_if(transcript, language, true), None, "{language:?}");
+        }
+        assert_eq!(strip_if("Um, please send the draft.", "en", false), None);
+    }
 
     #[test]
     fn fillers_leave_with_their_commas_and_spaces() {

@@ -8,6 +8,7 @@
 //! Device enumeration is skipped: the fixture is the only input.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -65,7 +66,7 @@ fn read(path: &Path) -> Result<(Vec<f32>, u32)> {
         }
     };
     let channels = usize::from(spec.channels.max(1));
-    let mono = super::mono(&samples, channels, |sample| *sample);
+    let mono = super::stream::mono(&samples, channels, |sample| *sample);
     if mono.len() < (spec.sample_rate / CHUNKS_PER_SECOND) as usize {
         return Err(eyre!("the audio fixture {} holds no audio", path.display()));
     }
@@ -110,16 +111,23 @@ pub(super) fn open(path: &Path) -> Result<AudioInput> {
     );
     Ok(AudioInput {
         _stream: None,
+        #[cfg(target_os = "macos")]
+        stereo_lease: None,
         chunks,
         sample_rate,
         device_name: NAME.into(),
+        uid: None,
         selection: Selection::InUse,
+        transport: super::transport::Transport::Other,
+        voice_path: super::stream::VoicePath::Raw,
         stream_errors,
         watch_service_restarts: false,
         restart_generation: super::audio_service_restart_generation(),
         hex_microphone: crate::audio::hex_microphone::capture_feed(sample_rate).1,
         stall_after: Some(STREAM_STALL_TIMEOUT),
         last_delivery: Mutex::new(Instant::now()),
+        reported_period: AtomicBool::new(false),
+        replay: Mutex::default(),
     })
 }
 

@@ -23,8 +23,8 @@ use crate::meeting::query::{Library, ListQuery, OffsetRange, SearchQuery, Transc
 
 const RESOURCE_SCHEME: &str = "hex-meeting://";
 
-const INSTRUCTIONS: &str = "Kit's locally recorded Hex meetings (calls captured on his Mac). \
-Speakers are `You` (Kit, his microphone) and `Them` (everyone else, system audio); individual \
+const INSTRUCTIONS: &str = "Locally recorded Hex meetings (calls captured on this Mac). \
+Speakers are `You` (this Mac's microphone) and `Them` (everyone else, system audio); individual \
 remote speakers are not separated. Transcripts come from local speech recognition and contain \
 misheard words, so search is stemmed and fuzzy by default. Typical flow: list_meetings or \
 search_transcripts to find a meeting and timestamp, then get_transcript around it, and \
@@ -202,6 +202,7 @@ present), start time, duration, status, transcript kind, participants, and wheth
                 query: args.query,
                 limit: args.limit.unwrap_or(20) as usize,
                 include_in_progress: args.include_in_progress.unwrap_or(true),
+                tag: None,
             },
             now_ms(),
         ))
@@ -228,6 +229,7 @@ and fuzzy for speech-recognition errors (Dax/DAX/Dacks).",
                 fuzzy: args.fuzzy.unwrap_or(true),
                 include_in_progress: args.include_in_progress.unwrap_or(true),
                 vocabulary: self.vocabulary(),
+                tag: None,
             },
             now_ms(),
         ))

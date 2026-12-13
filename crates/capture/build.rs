@@ -5,9 +5,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
-    if std::env::var_os("CARGO_FEATURE_HELPER").is_some() {
-        compile_helper();
-    }
+    // Every macOS build ships `scrawl-helper` (scripts/build-app.sh copies it
+    // into the bundle), so it always compiles here.
+    compile_helper();
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
     if let Ok(output) = Command::new("xcode-select").arg("-p").output()
         && output.status.success()
@@ -66,10 +66,13 @@ fn compile_helper() {
         default_plist
     };
 
+    // The profile directory is the parent of Cargo's `build` directory in every
+    // OUT_DIR layout, including 1.100's `build/<pkg>/<hash>/out`.
     let profile_dir = out_dir
         .ancestors()
-        .nth(3)
-        .expect("Unexpected OUT_DIR layout");
+        .find(|path| path.ends_with("build"))
+        .and_then(|path| path.parent())
+        .expect("OUT_DIR is not inside a Cargo build directory");
     let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => "arm64",
         Ok(other) => other,

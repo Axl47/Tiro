@@ -34,8 +34,16 @@ const INK_FADE_MS: u64 = 650;
 /// The start glow rises over the first 0.12 s and is gone by 1.1 s.
 const GLOW_RISE_MS: f32 = 120.0;
 const GLOW_FALL_MS: [f32; 2] = [350.0, 1100.0];
-/// While a capture records, the overlay looks for new strokes this often.
+/// While a capture draws or fades ink, the overlay ticks at 60 Hz.
 const FRAME: Duration = Duration::from_micros(16_667);
+/// While a capture records with no active strokes, glow, or Shift tip, poll
+/// less aggressively instead of spinning at 60 Hz.
+const IDLE_FRAME: Duration = Duration::from_millis(100);
+/// The key of the overlay's root element, which fills its viewport: reading
+/// its laid-out size (`Cx::layout_size`) is the overlay's own size in points,
+/// the space its pointer moves and its strokes are drawn in.
+#[cfg(target_os = "linux")]
+const INK_ROOT: &str = "ink";
 
 /// Scrawl's ink and laser colours: content drawn on the screen, like a
 /// pen's, not interface chrome, so they stay the same in either appearance.
@@ -178,18 +186,35 @@ fn start_glow(ms: f32) -> f32 {
 pub(crate) struct InkState {
     source: Option<InkSource>,
     scene: Scene,
-    /// The target the overlay covers, in global points.
-    placed: Option<[f32; 4]>,
+    /// The target the overlay covers, in its display's points, and that
+    /// display.
+    placed: Option<([f32; 4], rune::DisplayTarget)>,
     overlay: Option<OverlayHandle<InkState>>,
     shown: bool,
     /// The overlay takes the pointer to draw.
     drawing: bool,
+    /// The overlay sits over open menus ([`MACOS_INK_LEVEL`]); it drops
+    /// below the capsule while the pen is on, so the pen can be clicked off.
+    over_menus: bool,
     /// Where the pointer last was on the overlay, and where the pen went
     /// down (Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pointer: [f32; 2],
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pressed_at: [f32; 2],
+    /// The recorded output the pen was last placed for, by the portal's
+    /// `mapping_id` name (Linux).
+    #[cfg(target_os = "linux")]
+    recorded_output: Option<String>,
+    /// Whether the pen was moved to a named output, so a later recording
+    /// without one puts it back on the primary display (Linux).
+    #[cfg(target_os = "linux")]
+    moved: bool,
+    /// Whether this overlay can only show on XWayland (Linux Wayland without
+    /// layer-shell). Its surface is made with pointer regions and no keys, so
+    /// it stays in regions while not drawing: an XWayland window made
+    /// click-through can't take the pointer later.
+    xwayland: bool,
 }
 
 impl InkState {
@@ -211,8 +236,14 @@ impl InkState {
             overlay: None,
             shown: true,
             drawing: false,
+            over_menus: true,
             pointer: [0.0; 2],
             pressed_at: [0.0; 2],
+            #[cfg(target_os = "linux")]
+            recorded_output: None,
+            #[cfg(target_os = "linux")]
+            moved: false,
+            xwayland: false,
         }
     }
 }
@@ -222,12 +253,23 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     s.source = crate::capture_host::ink_source();
+    #[cfg(target_os = "linux")]
+    place_pen(s);
     let Some(source) = &s.source else {
         if s.shown {
             s.shown = false;
             s.placed = None;
             s.scene = Scene::default();
+            s.drawing = false;
+            s.pointer = [0.0; 2];
+            s.pressed_at = [0.0; 2];
             if let Some(overlay) = &s.overlay {
+                overlay.release_keys();
+                overlay.set_input(if s.xwayland {
+                    rune::OverlayInput::Regions
+                } else {
+                    rune::OverlayInput::None
+                });
                 overlay.hide();
             }
             return true;
@@ -235,14 +277,22 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
         return false;
     };
     let telemetry = &source.telemetry;
-    let ink = telemetry.ink_snapshot();
+    let ink = visible_snapshot(telemetry, source.now_ms());
     let tip = telemetry.shift_held.load(Ordering::Acquire).then(|| {
         *telemetry
             .pointer_screen
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     });
-    let scale = crate::capture_host::pixels_per_point() as f32;
+    let frame = ink.target;
+    // The display holding the target's centre: the overlay goes on it and
+    // draws in its points, at its own scale (a Windows monitor's may differ
+    // from the primary's).
+    let space = crate::capture_host::display_space_at(
+        frame.x + frame.width / 2.0,
+        frame.y + frame.height / 2.0,
+    );
+    let scale = space.scale as f32;
     #[cfg(target_os = "linux")]
     let mut scene = Scene::at(&ink, source.now_ms(), tip).in_points(scale);
     #[cfg(not(target_os = "linux"))]
@@ -253,13 +303,8 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
     {
         scene.glow = 0.0;
     }
-    let frame = ink.target;
-    let rect = [
-        frame.x as f32 / scale,
-        frame.y as f32 / scale,
-        scene.size[0],
-        scene.size[1],
-    ];
+    let local = space.local_points([frame.x, frame.y, frame.width, frame.height]);
+    let rect = [local[0], local[1], scene.size[0], scene.size[1]];
     let drawing = crate::capture_host::drawing();
     // The drawing surface's hit regions come from the view, so a change
     // must lay it out again even when no ink changed: without it, the
@@ -270,27 +315,59 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
         s.drawing = drawing;
         if let Some(overlay) = &s.overlay {
             overlay.set_input(if !drawing {
-                rune::OverlayInput::None
+                // XWayland can't turn a click-through surface back into one
+                // that takes the pointer, so it keeps regions with no hit
+                // area (`draw_surface`) while not drawing.
+                if s.xwayland {
+                    rune::OverlayInput::Regions
+                } else {
+                    rune::OverlayInput::None
+                }
             } else if cfg!(target_os = "linux") {
                 // Everything but the capsule's pill (`draw_surface`).
                 rune::OverlayInput::Regions
             } else {
                 rune::OverlayInput::All
             });
-            // For Escape, where the desktop gives the overlay the keyboard.
-            if drawing {
+            // For Escape, where the desktop gives the overlay the keyboard
+            // (see `asks_for_keys`).
+            if drawing && asks_for_keys(s.xwayland) {
                 overlay.request_keys();
+            } else if !drawing {
+                overlay.release_keys();
             }
         }
         if let Some(changed) = ON_DRAWING.get() {
             changed(drawing);
         }
     }
+    // While the pen is on the overlay takes every click, so it goes back
+    // under the capsule (whose pen turns drawing off); otherwise, Shift ink
+    // and the held key's ink show over open menus too. Other desktops
+    // ignore the macOS level.
+    let over_menus = !(drawing && crate::capture_host::pen_on());
+    if over_menus != s.over_menus {
+        s.over_menus = over_menus;
+        if let Some(overlay) = &s.overlay {
+            overlay.set_macos_level(if over_menus {
+                MACOS_INK_LEVEL
+            } else {
+                MACOS_UNDER_CAPSULE_LEVEL
+            });
+        }
+    }
     if let Some(overlay) = &s.overlay {
         // Linux keeps the whole screen: Wayland says nothing of where the
         // recorded screen is.
-        if cfg!(not(target_os = "linux")) && s.placed != Some(rect) {
-            s.placed = Some(rect);
+        // Elsewhere it goes on the display holding the target, in that
+        // display's points.
+        let on_display = matches!(&s.placed, Some((_, on)) if *on == space.target);
+        let moved = !on_display || matches!(&s.placed, Some((at, _)) if *at != rect);
+        if cfg!(not(target_os = "linux")) && moved {
+            if !on_display {
+                overlay.set_display(space.target.clone());
+            }
+            s.placed = Some((rect, space.target));
             overlay.set_placement(Some(rune::OverlayPlacement::Rect {
                 x: rect[0],
                 y: rect[1],
@@ -301,10 +378,19 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
         }
         if !s.shown {
             s.shown = true;
+            // Read at each show: the lab or this user's XWayland may have
+            // changed since the last one.
+            #[cfg(target_os = "linux")]
+            overlay.set_xwayland_input(crate::linux::annotate_overlays::on_xwayland());
             overlay.show();
         }
     }
-    tx.wake_after(FRAME);
+    let active = drawing
+        || tip.is_some()
+        || !scene.ink.is_empty()
+        || !scene.laser.is_empty()
+        || scene.glow > 0.0;
+    tx.wake_after(if active { FRAME } else { IDLE_FRAME });
     changed |= scene != s.scene;
     if changed {
         // The scene already holds every fade and tail at this instant;
@@ -313,6 +399,100 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
     }
     s.scene = scene;
     changed
+}
+
+fn visible_strokes(
+    strokes: &[scrawl_capture::model::Stroke],
+    now_ms: u64,
+) -> Vec<scrawl_capture::model::Stroke> {
+    strokes
+        .iter()
+        .filter(|stroke| {
+            now_ms.saturating_sub(stroke.t1)
+                < if stroke.laser {
+                    TAIL_MS
+                } else {
+                    INK_HOLD_MS + INK_FADE_MS
+                }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The recording keeps every stroke for export; the overlay needs only
+/// those still visible. Filter while borrowed, before cloning their points.
+/// Each lock is taken and released in its own statement: the input thread
+/// locks `live_ink` before `strokes`, so holding both here would deadlock.
+fn visible_snapshot(
+    telemetry: &scrawl_capture::capture::SharedCaptureTelemetry,
+    now_ms: u64,
+) -> InkSnapshot {
+    let target = *telemetry
+        .target_frame
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let strokes = visible_strokes(
+        &telemetry.strokes.lock().unwrap_or_else(|e| e.into_inner()),
+        now_ms,
+    );
+    let live = telemetry
+        .live_ink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let laser = telemetry
+        .active_laser
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    InkSnapshot {
+        target,
+        strokes,
+        live,
+        laser,
+        glow: telemetry.start_glow.load(Ordering::Acquire),
+    }
+}
+
+/// Moves the pen to the output the portal records, when it names one: the
+/// overlay opens there, and [`crate::capture_host::draw`] sizes strokes to
+/// that output's logical points instead of the stream's pixels. A later
+/// recording without a named output puts a moved pen back on the primary
+/// display.
+#[cfg(target_os = "linux")]
+fn place_pen(s: &mut InkState) {
+    let recorded = scrawl_capture::capture::recorded_output();
+    if recorded == s.recorded_output {
+        return;
+    }
+    let found = recorded.as_deref().and_then(crate::linux::output::find);
+    if let Some(name) = &recorded {
+        tracing::info!(
+            output = %name,
+            global = found.map(|output| output.global),
+            points = ?found.map(|output| output.points),
+            "the ink overlay follows the recorded output"
+        );
+    }
+    crate::linux::output::set_pen_points(found.map(|output| output.points));
+    if let Some(overlay) = &s.overlay {
+        match found {
+            // A new display recreates the layer surface on that output.
+            Some(output) => {
+                overlay.set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Wayland(
+                    output.global,
+                )));
+                s.moved = true;
+            }
+            // An unnamed recording leaves a pen that never moved where it is.
+            None if s.moved => {
+                overlay.set_display(rune::DisplayTarget::Primary);
+                s.moved = false;
+            }
+            None => {}
+        }
+    }
+    s.recorded_output = recorded;
 }
 
 /// Told when drawing starts or stops (the capsule lights its pen).
@@ -348,21 +528,44 @@ impl InkOverlay {
             DisplayTarget, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
             OverlaySpec,
         };
+        // On Wayland without layer-shell the overlay can only show on
+        // XWayland, which needs pointer regions when it is made and never
+        // gives an `OnDemand` overlay the keyboard. Everywhere else it stays
+        // click-through until drawing.
+        let xwayland = takes_xwayland_pointer();
         let spec = OverlaySpec::new("Hex ink", (1440.0, 900.0), view)
             .options(OverlayOptions {
                 placement: Some(OverlayPlacement::FullScreen),
                 display: DisplayTarget::Primary,
                 level: OverlayLevel::AboveStatus,
                 exclude_from_capture: !crate::capture_host::own_windows_recorded(),
-                input: OverlayInput::None,
+                input: if xwayland {
+                    OverlayInput::Regions
+                } else {
+                    OverlayInput::None
+                },
                 prewarm: true,
                 // Escape while drawing, asked for only then.
-                keys: rune::KeyPolicy::OnDemand,
+                keys: if asks_for_keys(xwayland) {
+                    rune::KeyPolicy::OnDemand
+                } else {
+                    rune::KeyPolicy::None
+                },
                 ..Default::default()
             })
+            // Over open menus too (`NSPopUpMenuWindowLevel`, 101), which
+            // sit far above the overlay levels: the ink marks what the
+            // pointer is on, including a menu bar item's open menu. Not
+            // drawing, it is click-through, so the menu keeps its clicks;
+            // `poll` drops it under the capsule while the pen is on.
+            .macos_level(MACOS_INK_LEVEL)
             .release_gpu_when_hidden()
             .poll(poll)
             .on_created(|c| {
+                // Covering its monitor, it must not read as a full-screen
+                // app to the Windows shell (#3616).
+                #[cfg(target_os = "windows")]
+                crate::windows::full_screen::mark_overlay("Hex ink");
                 if let Some(window) = c.window_number {
                     crate::capture_host::exclude_window(
                         crate::capture_host::OwnWindow::Ink,
@@ -372,13 +575,14 @@ impl InkOverlay {
             });
         let mut state = InkState::still(Scene::default());
         state.shown = false;
+        state.xwayland = xwayland;
         let overlay = app.overlay(spec, state);
         let handle = overlay.clone();
         overlay.update(move |s, _| s.overlay = Some(handle));
         Self { overlay }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     /// Lets screen recordings see the ink, or keeps it out.
     pub(crate) fn show_in_recordings(&self, shown: bool) {
         self.overlay.set_exclude_from_capture(!shown);
@@ -388,6 +592,39 @@ impl InkOverlay {
     /// one records. Safe from any thread.
     pub(crate) fn wake(&self) {
         self.overlay.update(|_, tx| tx.wake_after(Duration::ZERO));
+    }
+}
+
+/// The ink's macOS window level: one above `NSPopUpMenuWindowLevel` (101),
+/// so open menus, the menu bar and pop-ups never cover it.
+const MACOS_INK_LEVEL: isize = 102;
+/// The ink's macOS level while the pen is on: `OverlayLevel::AboveStatus`,
+/// under the capsule (`OverlayLevel::AboveOverlays`, 27).
+const MACOS_UNDER_CAPSULE_LEVEL: isize = 26;
+
+/// Whether the ink overlay asks for the keyboard (for Escape) while drawing.
+/// XWayland never focuses it. Windows' keyboard hook already hears Escape,
+/// and taking the keys there brings the full-screen overlay to the front:
+/// activating a topmost window raises it above the capsule, so the pen's
+/// second click landed on the ink instead of turning drawing off (#2955).
+/// Without the keys, the overlay also never activates on a click.
+fn asks_for_keys(xwayland: bool) -> bool {
+    !xwayland && cfg!(not(target_os = "windows"))
+}
+
+/// Whether this overlay can only show on XWayland (Linux Wayland without
+/// layer-shell), decided when it is made because keys and input are fixed
+/// then. Elsewhere, and on a compositor with layer-shell or X11, it is
+/// click-through until drawing and asks for the keyboard for Escape, except
+/// on Windows ([`asks_for_keys`]).
+fn takes_xwayland_pointer() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::annotate_overlays::ink_uses_xwayland_pointer()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 
@@ -410,7 +647,12 @@ pub(crate) fn view(s: &InkState, cx: &mut rune::Cx<InkState>) -> El {
         }
     };
     #[cfg(target_os = "linux")]
-    let mut root = draw_surface(s.drawing, cx.env().scale);
+    let space = crate::capture_host::InkSpace {
+        xwayland: s.xwayland,
+        viewport: cx.layout_size(INK_ROOT),
+    };
+    #[cfg(target_os = "linux")]
+    let mut root = draw_surface(s.drawing, cx.env().scale, space);
     if scene.is_empty() {
         return root;
     }
@@ -484,12 +726,14 @@ fn escape(_: &mut InkState, key: &rune::KeyEvent, _: &mut Tx) -> bool {
 /// The whole screen. While Annotate draws, every pointer move draws and
 /// the screen takes the pointer, except a hole over the capsule's pill (top
 /// centre, where the capsule's panel sits), so the pen can be clicked off.
-/// `scale` is the screen's pixels per point.
+/// `scale` is the screen's pixels per point, and `space` is where the
+/// overlay lays out (XWayland or a layer surface), which [`INK_ROOT`]'s
+/// laid-out size reads.
 #[cfg(target_os = "linux")]
-fn draw_surface(drawing: bool, scale: f32) -> El {
+fn draw_surface(drawing: bool, scale: f32, space: crate::capture_host::InkSpace) -> El {
     use super::surface::PANEL_W;
     use rune::{col, row};
-    let root = el().w_full().h_full();
+    let root = el().w_full().h_full().key(INK_ROOT);
     if !drawing {
         return root;
     }
@@ -503,12 +747,12 @@ fn draw_surface(drawing: bool, scale: f32) -> El {
                     rune::Phase::Down => {
                         s.pressed_at = s.pointer;
                         crate::capture_host::pen_button(true);
-                        crate::capture_host::draw(s.pointer[0], s.pointer[1], scale);
+                        crate::capture_host::draw(s.pointer[0], s.pointer[1], scale, space);
                     }
                     rune::Phase::Move => {
                         let at = [s.pressed_at[0] + d.dx, s.pressed_at[1] + d.dy];
                         s.pointer = at;
-                        crate::capture_host::draw(at[0], at[1], scale);
+                        crate::capture_host::draw(at[0], at[1], scale, space);
                     }
                     rune::Phase::Up => crate::capture_host::pen_button(false),
                 }
@@ -540,7 +784,7 @@ fn draw_surface(drawing: bool, scale: f32) -> El {
         .on_pointer_move_local(
             move |s: &mut InkState, p: rune::PointerEvent, tx: &mut Tx| {
                 s.pointer = [p.x, p.y];
-                crate::capture_host::draw(p.x, p.y, scale);
+                crate::capture_host::draw(p.x, p.y, scale, space);
                 tx.wake_after(Duration::ZERO);
             },
         )
@@ -670,6 +914,29 @@ pub(crate) mod tests {
             assert!(last - now < 0.06, "ink fades {last} → {now} at {ms} ms");
             last = now;
         }
+    }
+
+    #[test]
+    fn overlay_profile_expired_stroke_payload() {
+        let points = wave([0.1, 0.5], [0.9, 0.5], 240, 0.1);
+        let strokes = (0..1_200)
+            .map(|i| stroke(&points, i * 1_000, 1, i % 2 == 0))
+            .collect::<Vec<_>>();
+        let bytes = |strokes: &[Stroke]| {
+            strokes
+                .iter()
+                .map(|s| s.pts.len() * size_of::<i32>())
+                .sum::<usize>()
+        };
+        let before = bytes(&strokes);
+        let after = bytes(&visible_strokes(&strokes, 1_202_000));
+        assert_eq!((before, after), (3_456_000, 0));
+        for now in [0, 1_000, 1_200, 10_000, 1_200_000, 1_202_000] {
+            let full = snapshot(strokes.clone(), None, false);
+            let filtered = snapshot(visible_strokes(&strokes, now), None, false);
+            assert_eq!(Scene::at(&full, now, None), Scene::at(&filtered, now, None));
+        }
+        eprintln!("METRIC overlay.stroke_point_bytes_per_poll full={before} visible={after}");
     }
 
     #[test]

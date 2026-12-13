@@ -2,10 +2,13 @@ import { HexError } from "./errors.js"
 import type {
   Capabilities,
   DictationLevel,
+  DictationPartial,
   Health,
   ModelId,
   ModelInfo,
   ModelProgress,
+  TimedText,
+  TimestampGranularity,
   TranscriptionResult,
 } from "./types.js"
 import { MODEL_IDS } from "./types.js"
@@ -22,20 +25,20 @@ const MODEL_ID_SET: ReadonlySet<string> = new Set(MODEL_IDS)
 
 const CUSTOM_MODEL_ID = /^custom-[0-9a-f]{16}$/
 
-const isModelId = (value: string): value is ModelId =>
+export const isModelId = (value: string): value is ModelId =>
   MODEL_ID_SET.has(value) || CUSTOM_MODEL_ID.test(value)
 
-const record = (value: unknown): Record<string, unknown> | undefined =>
+export const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
     ? Object.fromEntries(Object.entries(value))
     : undefined
 
-const string = (value: unknown): string | undefined => typeof value === "string" ? value : undefined
-const boolean = (value: unknown): boolean | undefined => typeof value === "boolean" ? value : undefined
-const number = (value: unknown): number | undefined =>
+export const string = (value: unknown): string | undefined => typeof value === "string" ? value : undefined
+export const boolean = (value: unknown): boolean | undefined => typeof value === "boolean" ? value : undefined
+export const number = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined
 
-const invalid = (description: string): never => {
+export const invalid = (description: string): never => {
   throw new HexError("invalid-response", `HEX returned an invalid ${description}`)
 }
 
@@ -97,6 +100,12 @@ export const decodeHealth = (value: unknown): Health => {
   return { version, apiVersion: "2" }
 }
 
+const optionalBoolean = (input: Record<string, unknown>, key: string): boolean | undefined | null => {
+  const value = input[key]
+  if (value === undefined) return undefined
+  return boolean(value) ?? null
+}
+
 export const decodeCapabilities = (value: unknown): Capabilities => {
   const input = record(value)
   if (
@@ -106,7 +115,21 @@ export const decodeCapabilities = (value: unknown): Capabilities => {
     || input.partialTranscripts !== false
     || typeof input.serviceCapture !== "boolean"
   ) return invalid("capabilities response")
-  return { audioFormats: ["audio/wav"], partialTranscripts: false, serviceCapture: input.serviceCapture }
+  // Each flag is absent from hosts older than it; present, it must be a boolean.
+  const outputProcessing = optionalBoolean(input, "outputProcessing")
+  const dictationPartials = optionalBoolean(input, "dictationPartials")
+  const streams = optionalBoolean(input, "streams")
+  if (outputProcessing === null || dictationPartials === null || streams === null) {
+    return invalid("capabilities response")
+  }
+  return {
+    audioFormats: ["audio/wav"],
+    partialTranscripts: false,
+    serviceCapture: input.serviceCapture,
+    ...(outputProcessing === undefined ? {} : { outputProcessing }),
+    ...(dictationPartials === undefined ? {} : { dictationPartials }),
+    ...(streams === undefined ? {} : { streams }),
+  }
 }
 
 export const decodeDictationStart = (value: unknown): {
@@ -137,6 +160,14 @@ export const decodeDictationLevel = (value: unknown): DictationLevel => {
   const peakDb = input && number(input.peakDb)
   if (rmsDb === undefined || peakDb === undefined) return invalid("dictation level event")
   return { rmsDb, peakDb }
+}
+
+export const decodeDictationPartial = (value: unknown): DictationPartial => {
+  const input = record(value)
+  const stable = input && string(input.stable)
+  const tentative = input && string(input.tentative)
+  if (stable === undefined || tentative === undefined) return invalid("dictation partial event")
+  return { stable, tentative }
 }
 
 export const decodeModels = (value: unknown): readonly ModelInfo[] => {
@@ -179,14 +210,72 @@ export const decodeModels = (value: unknown): readonly ModelInfo[] => {
   })
 }
 
+const decodeTimedText = (value: unknown): TimedText | undefined => {
+  const input = record(value)
+  const text = input && string(input.text)
+  const startMs = input && number(input.startMs)
+  const endMs = input && number(input.endMs)
+  if (
+    text === undefined
+    || startMs === undefined
+    || endMs === undefined
+    || startMs < 0
+    || endMs < startMs
+  ) {
+    return undefined
+  }
+  return { text, startMs, endMs }
+}
+
+const decodeTimedTextList = (value: unknown): readonly TimedText[] | undefined => {
+  if (!Array.isArray(value)) return undefined
+  const spans: TimedText[] = []
+  for (const span of value) {
+    const decoded = decodeTimedText(span)
+    if (decoded === undefined) return undefined
+    spans.push(decoded)
+  }
+  return spans
+}
+
+const decodeGranularity = (value: unknown): TimestampGranularity | undefined =>
+  value === "segment" || value === "word" ? value : undefined
+
 export const decodeTranscription = (value: unknown): TranscriptionResult => {
   const input = record(value)
   const transcript = input && string(input.transcript)
   const durationMs = input && number(input.durationMs)
-  if (transcript === undefined || durationMs === undefined || durationMs < 0) {
+  const processed = input && (input.processed === undefined ? undefined : string(input.processed))
+  const granularity = input && (
+    input.timestampGranularity === undefined
+      ? undefined
+      : decodeGranularity(input.timestampGranularity)
+  )
+  const segments = input && (input.segments === undefined ? undefined : decodeTimedTextList(input.segments))
+  const words = input && (input.words === undefined ? undefined : decodeTimedTextList(input.words))
+  if (
+    transcript === undefined
+    || durationMs === undefined
+    || durationMs < 0
+    || (input?.processed !== undefined && processed === undefined)
+    || (input?.timestampGranularity !== undefined && granularity === undefined)
+    || (input?.segments !== undefined && segments === undefined)
+    || (input?.words !== undefined && words === undefined)
+    || (granularity !== undefined && segments === undefined)
+    || (segments !== undefined && granularity === undefined)
+    || (words !== undefined && granularity !== "word")
+    || (granularity === "word" && words === undefined)
+  ) {
     return invalid("transcription response")
   }
-  return { transcript, durationMs }
+  return {
+    transcript,
+    durationMs,
+    ...(processed === undefined ? {} : { processed }),
+    ...(granularity === undefined ? {} : { timestampGranularity: granularity }),
+    ...(segments === undefined ? {} : { segments }),
+    ...(words === undefined ? {} : { words }),
+  }
 }
 
 export const decodeProgress = (value: unknown): ModelProgress | "ok" => {

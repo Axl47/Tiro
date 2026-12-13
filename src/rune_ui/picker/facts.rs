@@ -6,7 +6,8 @@
 //!   that writes while you talk.
 //! - Wrong words: "1 in 62", from the error rate, only when the model was
 //!   measured in the saved language.
-//! - Languages, the download, and whether it reads your vocabulary.
+//! - Languages, and whether it reads your vocabulary. The download's size
+//!   is on the button that starts it.
 
 use rune::{El, TextStyle, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Progress};
@@ -17,8 +18,8 @@ use crate::rune_ui::Ui;
 use crate::rune_ui::controls::{ButtonKind, Paint, PushSize, button, status_dot};
 use crate::transcription::model_benchmarks::ErrorMetric;
 use crate::transcription::models::{
-    self as transcription_models, AUTO_LANGUAGE, ModelDefinition, ModelRuntime, Recommendation,
-    TranscriptionModelId, VocabularyUse, language_name,
+    self as transcription_models, AUTO_LANGUAGE, ModelDefinition, ModelRef, ModelRuntime,
+    Recommendation, TranscriptionModelId, VocabularyUse, language_name,
 };
 
 /// The one state a model shows.
@@ -46,7 +47,7 @@ impl State {
 }
 
 pub(super) struct Entry {
-    pub(super) def: &'static ModelDefinition,
+    pub(super) def: ModelRef,
     pub(super) recommendation: Option<Recommendation>,
     pub(super) supports: bool,
     pub(super) state: State,
@@ -66,20 +67,23 @@ pub(super) fn entries(ui: &Ui, language: &str, models: &[PickerModel]) -> Vec<En
     let details = picker::benchmark_details_on(ui);
     models
         .iter()
-        .map(|&(def, recommendation)| Entry {
-            def,
-            recommendation: picker::shown_recommendation(recommendation, def, language, details),
+        .map(|(def, recommendation)| Entry {
+            recommendation: picker::shown_recommendation(*recommendation, def, language, details),
             supports: def.supports_language(language),
             state: state(ui, def, language),
+            def: def.clone(),
         })
         .collect()
 }
 
-fn state(ui: &Ui, def: &'static ModelDefinition, language: &str) -> State {
-    let installed = ui.picker.installed(def, def.language_for(language));
+fn state(ui: &Ui, def: &ModelDefinition, language: &str) -> State {
+    let language = def.language_for(language);
+    let installed = ui.picker.installed(def, language);
+    let ready = ui.picker.ready(def, language);
     if let Some((label, fraction)) = picker::preparation(ui, def) {
         State::Preparing { label, fraction }
-    } else if picker::transcription_selection_is_active(&ui.settings.transcription, def, installed)
+    } else if picker::transcription_selection_is_active(&ui.settings.transcription, def, ready)
+        && ui.settings.transcription.language == language
         // A selected import that is missing or changed isn't what Hex runs.
         && (!def.id.is_custom() || def.available())
     {
@@ -106,13 +110,7 @@ pub(super) fn wait(def: &ModelDefinition) -> Option<f32> {
     if def.streams {
         return Some(0.0);
     }
-    let factor: f32 = def
-        .realtime
-        .trim_start_matches('~')
-        .strip_suffix('x')?
-        .parse()
-        .ok()?;
-    (factor > 0.0).then(|| TALK_SECONDS / factor)
+    def.realtime_factor().map(|factor| TALK_SECONDS / factor)
 }
 
 /// The wait in whole seconds as people feel it: none, under a second, or
@@ -131,8 +129,8 @@ pub(super) fn wait_label(def: &ModelDefinition) -> String {
     match (wait(def), wait_seconds(def)) {
         (None, _) | (_, None) => "—".into(),
         (Some(0.0), _) => tr("No wait").into(),
-        (Some(seconds), _) if seconds < 1.0 => tr("Under 1 s").into(),
-        (_, Some(seconds)) => tr_fill("{} s", &seconds.to_string()),
+        (Some(seconds), _) if seconds < 1.0 => tr("Under 1s").into(),
+        (_, Some(seconds)) => tr_fill("{}s", &seconds.to_string()),
     }
 }
 
@@ -184,23 +182,14 @@ pub(super) fn languages_label(def: &ModelDefinition) -> String {
 }
 
 /// Whether transcription reads the vocabulary: Whisper and Qwen3-ASR as
-/// their prompt, Parakeet only with Labs › Vocabulary biasing.
+/// their prompt, Parakeet unless Vocabulary's boost is Off.
 pub(super) fn reads_vocabulary(ui: &Ui, def: &ModelDefinition) -> bool {
     match def.vocabulary_use() {
         VocabularyUse::Prompt => true,
         VocabularyUse::Bias => {
-            let feature = crate::labs::Feature::VocabularyBiasing;
-            feature.shipped() && feature.on(&ui.settings)
+            ui.settings.vocabulary_boost != crate::dictation::vocabulary::VocabularyBoost::Off
         }
         VocabularyUse::None => false,
-    }
-}
-
-/// Bytes a choice still has to download.
-pub(super) fn to_download(entry: &Entry) -> u64 {
-    match entry.state {
-        State::NotDownloaded | State::Preparing { .. } => entry.def.download_bytes().unwrap_or(0),
-        _ => 0,
     }
 }
 
@@ -209,15 +198,6 @@ pub(super) fn size_text(def: &ModelDefinition) -> String {
     match def.runtime {
         ModelRuntime::AppleSpeech => tr("Managed by macOS").into(),
         ModelRuntime::Gguf(_) => def.size_label(),
-    }
-}
-
-/// The download row's value: the size, or that nothing is left to fetch.
-pub(super) fn download_label(entry: &Entry) -> String {
-    match entry.state {
-        State::InUse | State::Downloaded => tr("Downloaded").into(),
-        State::OnComputer => tr("On this computer").into(),
-        _ => size_text(entry.def),
     }
 }
 
@@ -233,52 +213,54 @@ pub(super) fn blurb(def: &ModelDefinition) -> &'static str {
         M::ParakeetUnifiedEnglish => {
             tr("Writes while you talk, so the text is ready when you let go")
         }
-        M::CohereTranscribe => tr("The fewest wrong words, in 14 languages. A big download"),
+        M::CohereTranscribe => tr("The 14-language Cohere model before Cohere 2.0. A big download"),
+        M::CohereTranscribe2 => tr("Cohere 2.0 in 14 languages, with auto-detect and word timing"),
+        M::CohereTranscribe2Nano => tr("Smaller, faster Cohere 2.0 in 14 languages"),
         M::WhisperLargeV3Turbo => tr("Almost any language, and it reads your vocabulary"),
         M::ParakeetV2 => tr("The English model before Parakeet Unified"),
         M::ParakeetV3 => tr("25 European languages, and it hears which one you speak"),
+        M::Orukeet => tr("A Parakeet v3 fine-tune, a bit more accurate in 20 of its 25 languages"),
+        M::FluidSpeechPro => tr("A Parakeet v3 retrain with fewer wrong words in its 25 languages"),
         M::ParakeetUltra => tr("Parakeet v3, retrained for fewer wrong words"),
         M::Qwen3Asr06B => tr("Chinese and 29 more, and it reads your vocabulary"),
+        M::Qwen3Asr17B => tr("More accurate in Chinese and 29 more, and it reads your vocabulary"),
         M::QwenCleoAsr17B => tr("Egyptian Arabic, mixed with English"),
         M::IvritWhisperLargeV3Turbo => tr("Whisper, tuned for Hebrew"),
-        M::SenseVoiceSmall => tr("Chinese, Japanese, Korean and English. A small download"),
         M::UnderdogBark3Pro => tr("Parakeet, tuned for fewer wrong words in English"),
         M::UnderdogBark3Clean => tr("English, with the ums and uhs taken out"),
         M::Nemotron35Asr => tr("Writes while you talk, in 27 languages"),
         M::GigaAmV3 => tr("Russian, with punctuation. A small download"),
         M::NbWhisperMedium => tr("Whisper, tuned for Norwegian by its National Library"),
+        M::KbWhisperMedium => tr("Whisper, tuned for Swedish by its National Library"),
         M::GraniteSpeech5 => tr("IBM's model for seven languages, with punctuation"),
         M::AppleSpeech => tr("Apple's speech recognition, kept up to date by macOS"),
         M::Custom(_) => "",
     }
 }
 
-/// A list row's recommendation, and whether it is the one to read first.
-pub(super) fn list_role(entry: &Entry) -> Option<(&'static str, bool)> {
-    Some(match entry.recommendation? {
-        Recommendation::Recommended => (tr("Recommended"), true),
-        Recommendation::MostAccurate => (tr("Fewest wrong words"), false),
-        Recommendation::Fastest => (tr("Fastest"), false),
-        Recommendation::Vocabulary => (tr("Reads your vocabulary"), false),
-    })
-}
-
-/// What a model is best at among `others`, for its eyebrow.
-pub(super) fn role(ui: &Ui, entry: &Entry, others: &[&Entry]) -> Option<&'static str> {
+/// What a model is best at among `others`, for its eyebrow, with the key
+/// of the compare row that measures the same thing, if one does.
+pub(super) fn role(
+    ui: &Ui,
+    entry: &Entry,
+    others: &[&Entry],
+) -> Option<(&'static str, Option<&'static str>)> {
     match entry.recommendation {
-        Some(Recommendation::Recommended) => Some(tr("Recommended")),
-        Some(Recommendation::MostAccurate) => Some(tr("Fewest wrong words")),
-        Some(Recommendation::Fastest) => Some(tr("Fastest")),
-        Some(Recommendation::Vocabulary) => Some(tr("Reads your vocabulary")),
+        Some(Recommendation::Recommended) => Some((tr("Recommended"), None)),
+        Some(Recommendation::MostAccurate) => Some((tr("Most accurate"), Some("wrong"))),
+        Some(Recommendation::Fastest) => Some((tr("Fastest"), Some("wait"))),
+        Some(Recommendation::Vocabulary) => Some((tr("Reads your vocabulary"), Some("vocabulary"))),
         None if others.len() > 1
             && others.iter().all(|other| {
-                language_count(other.def) < language_count(entry.def)
+                language_count(&other.def) < language_count(&entry.def)
                     || other.def.id == entry.def.id
             }) =>
         {
-            Some(tr("Most languages"))
+            Some((tr("Most languages"), Some("languages")))
         }
-        None if reads_vocabulary(ui, entry.def) => Some(tr("Reads your vocabulary")),
+        None if reads_vocabulary(ui, &entry.def) => {
+            Some((tr("Reads your vocabulary"), Some("vocabulary")))
+        }
         None => None,
     }
 }
@@ -380,10 +362,45 @@ pub(super) fn compact_progress(p: Paint, entry: &Entry) -> El {
         .child(cancel_button(p))
 }
 
+/// Progress on one line, for the compare view's action row: the percentage
+/// and a bar (or the stage alone), then the ×.
+pub(super) fn progress_line(p: Paint, entry: &Entry) -> El {
+    let State::Preparing { label, fraction } = &entry.state else {
+        return row();
+    };
+    let mut line = row().key("preparing").w_full().gap(8.0).center_y();
+    line = match fraction {
+        Some(fraction) => line
+            .child(
+                text(format!("{:.0}%", fraction * 100.0))
+                    .key("percent")
+                    .font(tnum(p.k.ty.small_medium))
+                    .color(p.text())
+                    // Holds the bar still as the digits grow.
+                    .min_w(28.0),
+            )
+            .child(
+                Progress::new(Some(*fraction))
+                    .build(p.k)
+                    .grow(1.0)
+                    .label(label.clone()),
+            ),
+        None => line.child(
+            text(label.clone())
+                .key("stage")
+                .font(tnum(p.k.ty.small_medium))
+                .color(p.text())
+                .grow(1.0)
+                .truncate(),
+        ),
+    };
+    line.child(cancel_button(p))
+}
+
 /// Use or Download for a model that can be chosen, at the button size of
 /// the compare columns.
 pub(super) fn choose_button(p: Paint, entry: &Entry, primary: bool) -> El {
-    let def = entry.def;
+    let def = entry.def.clone();
     let label = if downloads(entry) {
         tr_fill("Download {}", &def.size_label())
     } else {
@@ -398,17 +415,17 @@ pub(super) fn choose_button(p: Paint, entry: &Entry, primary: bool) -> El {
         } else {
             ButtonKind::Secondary
         },
-        move |ui: &mut Ui, _| choose(ui, def),
+        move |ui: &mut Ui, _| choose(ui, &def),
     )
 }
 
 /// The list's quieter Use or download action, at row size.
 pub(super) fn row_choose_button(p: Paint, entry: &Entry) -> El {
-    let def = entry.def;
+    let def = entry.def.clone();
     if !downloads(entry) {
         return Button::new(tr("Use"))
             .variant(ButtonVariant::Neutral)
-            .on_press_tx(move |ui: &mut Ui, _| choose(ui, def))
+            .on_press(move |ui: &mut Ui| choose(ui, &def))
             .build_small_push(p.k)
             .key("choose-model");
     }
@@ -427,7 +444,7 @@ pub(super) fn row_choose_button(p: Paint, entry: &Entry) -> El {
                 )
                 .child(text(size).key("label").font(tnum(font)).color(ink))
         })
-        .on_press_tx(move |ui: &mut Ui, _| choose(ui, def))
+        .on_press(move |ui: &mut Ui| choose(ui, &def))
         .build_small_push(p.k)
         .key("choose-model")
         // A ghost's label lines up with the row's other right edges.

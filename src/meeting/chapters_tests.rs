@@ -4,12 +4,7 @@ use std::fs;
 use std::sync::atomic::AtomicUsize;
 
 fn entry(source: MeetingSource, start_ms: u64, text: &str) -> TranscriptEntry {
-    TranscriptEntry {
-        source,
-        start_ms,
-        end_ms: start_ms + 5_000,
-        text: text.into(),
-    }
+    TranscriptEntry::new(source, start_ms, start_ms + 5_000, text)
 }
 
 /// One line every 30 s, alternating speakers so each is its own turn: the
@@ -202,6 +197,23 @@ fn the_prompt_names_the_current_chapter_terms_and_only_new_lines() {
 }
 
 #[test]
+fn chapter_prompts_keep_the_transcripts_language() {
+    assert!(
+        INSTRUCTIONS.contains(
+            "Write the chapter title and summary in the same language as the transcript."
+        )
+    );
+    assert!(!INSTRUCTIONS.contains("these instructions are in English"));
+    assert!(!INSTRUCTIONS.contains("never translate"));
+    assert!(INSTRUCTIONS.contains("State the topic directly"));
+    assert!(INSTRUCTIONS.contains("never describe the transcript"));
+    assert!(
+        REFINE_INSTRUCTIONS
+            .contains("The transcript may be in a language other than English; that never changes")
+    );
+}
+
+#[test]
 fn a_confirming_pass_on_yet_another_topic_waits_for_its_own_confirmation() {
     let mut state = Chaptering::default();
     state.merge(said("Image storage", false), &window(0, 180_000));
@@ -388,8 +400,7 @@ fn the_boundary_pass_fails_only_when_every_call_does() {
     assert_eq!(starts(&partly), [0, 180_000, 360_000]);
     assert_eq!((partly.moved, partly.calls), (1, 2));
     // Past the deadline, or with one chapter, nothing is asked.
-    let late = refine_with(&live, Duration::ZERO, Vec::new()).unwrap();
-    assert_eq!((late.chapters.as_slice(), late.calls), (live.as_slice(), 0));
+    assert!(refine_with(&live, Duration::ZERO, Vec::new()).is_err());
     let single = refine_with(&live[..1], Duration::from_secs(1), Vec::new()).unwrap();
     assert_eq!((single.moved, single.calls, single.prompt_chars), (0, 0, 0));
 }
@@ -562,12 +573,28 @@ fn a_section_holds_its_chapters_turns_as_markdown() {
     assert_eq!(chapter_entries(&entries, &chapters, 1).len(), 2);
     assert!(chapter_entries(&entries, &chapters, 2).is_empty());
     assert_eq!(
-        section_markdown(&chapters[0], &chapter_entries(&entries, &chapters, 0)),
+        section_markdown(
+            &chapters[0],
+            &chapter_entries(&entries, &chapters, 0),
+            Labels::default()
+        ),
         "## Image storage\n\nWhere images live.\n\n**Them** · 00:00\nWhere do images live?\n\n**You** · 01:00\nIn the bucket."
     );
     assert_eq!(
-        section_markdown(&chapters[1], &chapter_entries(&entries, &chapters, 1)),
+        section_markdown(
+            &chapters[1],
+            &chapter_entries(&entries, &chapters, 1),
+            Labels::default()
+        ),
         "## Motion lint\n\n**Them** · 03:20\nNow the lint rules.\n\n**You** · 03:50\nThey flag snaps."
+    );
+    assert_eq!(
+        section_markdown(
+            &chapters[1],
+            &chapter_entries(&entries, &chapters, 1),
+            Labels::imported(&crate::meeting::Speakers::default())
+        ),
+        "## Motion lint\n\n**Speaker** · 03:20\nNow the lint rules.\n\n**Speaker** · 03:50\nThey flag snaps."
     );
 }
 
@@ -712,6 +739,57 @@ fn finishing_hands_over_chapters_not_yet_taken_and_the_departure_stop_opened() {
         ])
     );
     assert_eq!(live.finish(), None);
+}
+
+#[test]
+fn a_chapter_retitle_rewrites_an_unedited_notes_file_heading() {
+    let folder = std::env::temp_dir().join(format!(
+        "hex-chapter-notes-file-{}-{}",
+        std::process::id(),
+        crate::desktop::events::now_ms()
+    ));
+    fs::create_dir_all(&folder).unwrap();
+    let transcript = folder.join("2026-10-15 1418 Team sync.transcript.md");
+    fs::write(&transcript, "# Team sync\n").unwrap();
+    let notes = folder.join("2026-10-15 1418 Team sync.notes.md");
+    let mut manifest: MeetingManifest = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "id": "1760000000000-1",
+        "title": "Team sync",
+        "title_source": "user",
+        "status": "complete",
+        "created_at_ms": 1_760_000_000_000_u64,
+        "ended_at_ms": 1_760_000_060_000_u64,
+        "duration_ms": 60_000,
+        "system": {"file": "system.wav", "samples": 0, "dropped_packets": 0},
+        "microphone": {"file": "microphone.wav", "samples": 0, "dropped_packets": 0},
+        "error": null,
+        "export_path": transcript,
+        "notes": {"title": "Team sync", "summary": "Covered the plan."},
+        "chapters": [{"title": "Plan", "summary": "", "start_ms": 0}]
+    }))
+    .unwrap();
+    fs::write(
+        &notes,
+        crate::meeting::notes_file::render(&manifest, &transcript),
+    )
+    .unwrap();
+    manifest.notes_export_path = Some(notes.clone());
+    manifest.notes_export_sha256 = Some(crate::meeting::text_sha256(&fs::read(&notes).unwrap()));
+
+    manifest.title = "Arcade planning".into();
+    retitle_export(&mut manifest, "Team sync");
+
+    assert_eq!(manifest.export_path, Some(transcript.clone()));
+    assert!(transcript.exists());
+    let written = fs::read_to_string(&notes).unwrap();
+    assert!(written.starts_with("# Arcade planning\n"));
+    assert!(written.contains("The transcript has the details."));
+    assert_eq!(
+        manifest.notes_export_sha256,
+        Some(crate::meeting::text_sha256(written.as_bytes()))
+    );
+    fs::remove_dir_all(folder).unwrap();
 }
 
 fn chapter_with(title: &str, start_ms: u64) -> Chapter {

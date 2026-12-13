@@ -8,13 +8,21 @@ use clap::{Args, Subcommand};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
 
+use crate::app_settings::AppSettings;
 use crate::dictation::vocabulary::VocabularyEntry;
 use crate::history::stats::HistoryStats;
-use crate::history::{HistoryEntry, HistoryKind, HistoryRetention};
+use crate::history::{HistoryEntry, HistoryKind, HistoryRetention, recordings};
+use crate::meeting::Labels;
 use crate::meeting::query::{
-    ChapterView, Library, ListQuery, Meeting, OffsetRange, SearchQuery, TextHit, TimeRange,
-    TranscriptSource, search_texts,
+    ChapterView, Library, ListQuery, Meeting, OffsetRange, SearchMatches, SearchQuery, TextHit,
+    TimeRange, TranscriptSource, search_texts,
 };
+
+mod subtitles;
+use subtitles::{SubtitleFormat, render_subtitles};
+mod tags;
+pub use tags::TagsCommand;
+use tags::require_tags;
 
 #[derive(Args, Debug)]
 pub struct HistoryArgs {
@@ -81,6 +89,9 @@ pub struct MeetingListArgs {
     until: Option<String>,
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=200))]
     limit: u32,
+    /// Only meetings with this tag, ignoring case (Labs › Meeting tags).
+    #[arg(long)]
+    tag: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -91,6 +102,7 @@ impl Default for MeetingListArgs {
             since: None,
             until: None,
             limit: 20,
+            tag: None,
             json: false,
         }
     }
@@ -108,10 +120,10 @@ pub enum MeetingsCommand {
         md: bool,
         #[arg(long)]
         json: bool,
-        /// SubRip subtitles, one cue per speaker turn (Labs › Subtitle export).
+        /// SubRip subtitles, one cue per speaker turn.
         #[arg(long, conflicts_with_all = ["md", "json", "vtt"])]
         srt: bool,
-        /// WebVTT subtitles, one cue per speaker turn (Labs › Subtitle export).
+        /// WebVTT subtitles, one cue per speaker turn.
         #[arg(long, conflicts_with_all = ["md", "json"])]
         vtt: bool,
         /// Only entries overlapping this offset or later: mm:ss, h:mm:ss, or seconds.
@@ -134,13 +146,25 @@ pub enum MeetingsCommand {
     /// Search transcripts and notes with the same stemmed, fuzzy BM25 query as MCP.
     Search {
         query: String,
+        /// Limit the search to one meeting, by id, unique prefix, or latest.
+        #[arg(long)]
+        meeting: Option<String>,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
         until: Option<String>,
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=50))]
         limit: u32,
+        /// Search only meetings with this tag, ignoring case (Labs › Meeting
+        /// tags). Matches are still words in transcripts and notes.
+        #[arg(long, conflicts_with = "meeting")]
+        tag: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
+    /// List, add, and remove meeting tags (Labs › Meeting tags).
+    #[command(subcommand)]
+    Tags(TagsCommand),
     /// Start recording a meeting in the running Hex, visibly, as the menu
     /// bar's Record Meeting does (needs meetings.enabled).
     Record {
@@ -153,11 +177,50 @@ pub enum MeetingsCommand {
     },
     /// Stop the recording meeting and transcribe it (Stop & Transcribe).
     Stop {
+        /// Stop only this meeting (the id `hex status --json` prints); another
+        /// meeting recording is left running and the command exits 1.
+        #[arg(long)]
+        id: Option<String>,
         #[command(flatten)]
         output: crate::control::cli::Output,
     },
     /// Copy the last meeting's transcript to the clipboard.
     CopyLast {
+        #[command(flatten)]
+        output: crate::control::cli::Output,
+    },
+    /// Delete a finished meeting: move its exported Markdown and its recording
+    /// folder to the Trash, as the Meetings pane's Delete does. Nothing is
+    /// removed outright, and Hex asks for no confirmation; ask the person
+    /// first.
+    Delete {
+        /// The exact id `hex meetings list --json` prints.
+        id: String,
+        #[command(flatten)]
+        output: crate::control::cli::Output,
+    },
+    /// Transcribe a finished meeting again from its saved audio, in another
+    /// language (Labs › Transcribe meetings again). The transcript it
+    /// replaces is kept; `restore-transcript` swaps it back. Answers once the
+    /// run is under way; Meetings shows its progress.
+    Retranscribe {
+        /// The exact id `hex meetings list --json` prints.
+        id: String,
+        /// The language code to transcribe in, such as `de` or `auto`, when
+        /// the speech model takes one (default: dictation's language).
+        #[arg(long)]
+        language: Option<String>,
+        /// Stop the run under way instead; nothing changes.
+        #[arg(long, conflicts_with = "language")]
+        cancel: bool,
+        #[command(flatten)]
+        output: crate::control::cli::Output,
+    },
+    /// Swap a meeting's transcript with the one `retranscribe` replaced
+    /// (Labs › Transcribe meetings again).
+    RestoreTranscript {
+        /// The exact id `hex meetings list --json` prints.
+        id: String,
         #[command(flatten)]
         output: crate::control::cli::Output,
     },
@@ -177,6 +240,10 @@ struct HistoryRow<'a> {
     score: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     snippet: Option<String>,
+    /// The entry's kept audio file (Labs › Keep recordings), while it is
+    /// still beside the store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -193,9 +260,10 @@ fn history_output<'a>(
     retention: HistoryRetention,
     now: u64,
     vocabulary: &[VocabularyEntry],
+    recordings: Option<&Path>,
 ) -> Result<HistoryOutput<'a>> {
     let range = TimeRange::parse(args.since.as_deref(), args.until.as_deref(), now)?;
-    let cutoff = retention.max_age_ms().map(|age| now.saturating_sub(age));
+    let cutoff = retention.cutoff(now);
     let app = args.app.as_ref().map(|s| s.to_lowercase());
     let grep = args.grep.as_ref().map(|s| s.to_lowercase());
     let mut matching: Vec<_> = entries
@@ -242,6 +310,9 @@ fn history_output<'a>(
             raw_text: args.raw.then_some(entry.raw_text.as_str()),
             score: hit.as_ref().map(|hit| (hit.score * 100.0).round() / 100.0),
             snippet: hit.map(|hit| hit.snippet),
+            recording: recordings
+                .and_then(|recordings| recordings::saved(recordings, entry))
+                .map(|path| path.to_string_lossy().into_owned()),
         })
         .collect();
     Ok(HistoryOutput {
@@ -277,16 +348,21 @@ fn rank_history<'a>(
 }
 
 /// Read only this setting, without loading AppSettings (which migrates and writes).
-fn retention(root: &Path) -> Result<HistoryRetention> {
+fn retention(root: &Path) -> Result<(HistoryRetention, u32)> {
     #[derive(Default, Deserialize)]
     struct Settings {
         #[serde(default)]
         history_retention: HistoryRetention,
+        #[serde(
+            default = "default_typing_wpm",
+            deserialize_with = "lenient_typing_wpm"
+        )]
+        typing_wpm: u32,
     }
     let file = match std::fs::File::open(root.join("settings.json")) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(HistoryRetention::default());
+            return Ok((HistoryRetention::default(), default_typing_wpm()));
         }
         Err(error) => return Err(error).wrap_err("could not read history retention"),
     };
@@ -297,7 +373,26 @@ fn retention(root: &Path) -> Result<HistoryRetention> {
     }
     let settings: Settings = serde_json::from_slice(&bytes)
         .wrap_err("could not read history retention; settings.json is invalid")?;
-    Ok(settings.history_retention)
+    Ok((settings.history_retention, settings.typing_wpm))
+}
+
+fn default_typing_wpm() -> u32 {
+    crate::app_settings::DEFAULT_TYPING_WPM
+}
+
+/// A saved typing speed of any JSON shape: a number is clamped, and
+/// anything else (text, null, a negative number) reads as the default so one
+/// bad field never breaks `hex history`.
+fn lenient_typing_wpm<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .and_then(|wpm| u32::try_from(wpm).ok())
+        .map(crate::app_settings::clamp_typing_wpm)
+        .unwrap_or(default_typing_wpm()))
 }
 
 #[derive(Serialize)]
@@ -306,6 +401,33 @@ struct StatsOutput {
     retention: HistoryRetention,
     #[serde(flatten)]
     stats: HistoryStats,
+    /// Labs › Dictation stats' daily rollup, filled in by `hex history
+    /// stats` after the totals; the command refuses while the lab is off, so
+    /// successful output always has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yearly: Option<YearlyOutput>,
+}
+
+/// The Labs › Dictation stats rollup in `hex history stats --json`.
+#[derive(Serialize)]
+struct YearlyOutput {
+    dictations: u64,
+    words: u64,
+    audio_ms: u64,
+    hours: [u64; 24],
+    days: Vec<crate::history::usage::UsageDay>,
+}
+
+impl From<&crate::history::usage::Usage> for YearlyOutput {
+    fn from(usage: &crate::history::usage::Usage) -> Self {
+        Self {
+            dictations: usage.dictations(),
+            words: usage.words(),
+            audio_ms: usage.audio_ms(),
+            hours: usage.hours(),
+            days: usage.days().to_vec(),
+        }
+    }
 }
 
 /// The retained entries in the range, summed up.
@@ -313,12 +435,14 @@ fn stats_output(
     entries: &[HistoryEntry],
     since: Option<&str>,
     until: Option<&str>,
-    retention: HistoryRetention,
+    settings: (HistoryRetention, u32),
     now: u64,
     day_of: impl Fn(u64) -> i64,
+    hour_of: impl Fn(u64) -> usize,
 ) -> Result<StatsOutput> {
+    let (retention, typing_wpm) = settings;
     let range = TimeRange::parse(since, until, now)?;
-    let cutoff = retention.max_age_ms().map(|age| now.saturating_sub(age));
+    let cutoff = retention.cutoff(now);
     let stats = crate::history::stats::summarize(
         entries
             .iter()
@@ -326,11 +450,14 @@ fn stats_output(
             .filter(|entry| range.contains(entry.timestamp_ms)),
         day_of(now),
         day_of,
+        hour_of,
+        typing_wpm,
     );
     Ok(StatsOutput {
         version: 1,
         retention,
         stats,
+        yearly: None,
     })
 }
 
@@ -346,20 +473,34 @@ fn require_history_stats(on: bool) -> Result<()> {
     }
 }
 
+/// Labs › Dictation stats' rollup for `hex history stats --json`. `hex
+/// history stats` refuses while the lab is off, so the field is always there.
+fn yearly_output(history: &Path, now: u64) -> YearlyOutput {
+    let usage = crate::history::usage::Usage::load(
+        &crate::history::usage::path(history),
+        crate::history::stats::local_day(now),
+    );
+    YearlyOutput::from(&usage)
+}
+
 /// `hex history stats`.
 fn history_stats(since: Option<&str>, until: Option<&str>, json: bool) -> Result<()> {
     require_history_stats(crate::labs::history_stats())?;
     let root = crate::app_paths::support_dir()?;
-    let entries = crate::history::read_snapshot(&root.join("history.json"))
-        .wrap_err("could not read history.json")?;
-    let output = stats_output(
+    let history = root.join("history.json");
+    let entries =
+        crate::history::read_snapshot(&history).wrap_err("could not read history.json")?;
+    let now = crate::desktop::events::now_ms();
+    let mut output = stats_output(
         &entries,
         since,
         until,
         retention(&root)?,
-        crate::desktop::events::now_ms(),
+        now,
         crate::history::stats::local_day,
+        crate::history::stats::local_hour,
     )?;
+    output.yearly = Some(yearly_output(&history, now));
     let mut out = io::stdout().lock();
     if json {
         return write_json(&mut out, &output);
@@ -376,6 +517,15 @@ fn stats_text(stats: &HistoryStats) -> String {
     match stats.words_per_minute {
         Some(wpm) => text.push_str(&format!("Words per minute: {wpm}\n")),
         None => text.push_str("Words per minute: unknown (no recorded audio)\n"),
+    }
+    text.push_str(&format!(
+        "Time saved: {} min (typing at {} words per minute)\n",
+        stats.time_saved_ms / 60_000,
+        stats.typing_wpm
+    ));
+    match stats.busiest_hour {
+        Some(hour) => text.push_str(&format!("Busiest hour: {hour:02}:00\n")),
+        None => text.push_str("Busiest hour: unknown\n"),
     }
     text.push_str(&format!(
         "Changed by Output: {} ({}%)\n",
@@ -397,19 +547,33 @@ fn stats_text(stats: &HistoryStats) -> String {
     text
 }
 
+/// Labs › Keep recordings for `hex history`, read from the saved settings:
+/// this command never applies them to the process, so the runtime switch
+/// (`crate::labs::keep_recordings`) can read off while the lab is on.
+fn keep_recordings(settings: &AppSettings) -> bool {
+    crate::labs::Feature::KeepRecordings.saved_on(settings)
+}
+
 pub fn history(args: &HistoryArgs) -> Result<()> {
     if let Some(HistoryAction::Stats { since, until, json }) = &args.action {
         return history_stats(since.as_deref(), until.as_deref(), *json);
     }
     let root = crate::app_paths::support_dir()?;
-    let entries = crate::history::read_snapshot(&root.join("history.json"))
-        .wrap_err("could not read history.json")?;
+    let history = root.join("history.json");
+    let entries =
+        crate::history::read_snapshot(&history).wrap_err("could not read history.json")?;
+    let settings = AppSettings::read().wrap_err("could not read settings.json")?;
+    let recordings = keep_recordings(&settings).then(|| {
+        let directory = recordings::directory(&history);
+        std::path::absolute(&directory).unwrap_or(directory)
+    });
     let output = history_output(
         &entries,
         args,
-        retention(&root)?,
+        retention(&root)?.0,
         crate::desktop::events::now_ms(),
         &crate::dictation::vocabulary::read_saved(&root),
+        recordings.as_deref(),
     )?;
     let mut out = io::stdout().lock();
     if args.json {
@@ -453,9 +617,18 @@ struct MeetingRow<'a> {
     in_progress: bool,
     transcript_source: &'static str,
     warnings: &'a [String],
+    /// The meeting's named speakers; only meetings with some carry the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speakers: Option<&'a crate::meeting::Speakers>,
+    /// The meeting's tags, `[]` for none; only while Labs › Meeting tags is
+    /// on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<&'a [String]>,
 }
 
-fn meeting_row(meeting: &Meeting, now: u64) -> MeetingRow<'_> {
+/// A meeting's JSON row; with `tags` (Labs › Meeting tags on) it carries
+/// its tags.
+fn meeting_row(meeting: &Meeting, now: u64, tags: bool) -> MeetingRow<'_> {
     MeetingRow {
         id: &meeting.id,
         title: meeting.title(),
@@ -470,15 +643,22 @@ fn meeting_row(meeting: &Meeting, now: u64) -> MeetingRow<'_> {
             TranscriptSource::Missing => "missing",
         },
         warnings: &meeting.warnings,
+        speakers: Some(&meeting.manifest.speakers).filter(|speakers| !speakers.is_empty()),
+        tags: tags.then_some(meeting.manifest.tags.as_slice()),
     }
 }
 
-fn meeting_json(meeting: &Meeting, range: OffsetRange, now: u64) -> Result<serde_json::Value> {
+fn meeting_json(
+    meeting: &Meeting,
+    range: OffsetRange,
+    now: u64,
+    tags: bool,
+) -> Result<serde_json::Value> {
     let notes = meeting.manifest.notes.as_ref().map(|notes| serde_json::json!({
         "title": notes.title, "summary": notes.summary, "generated_at_ms": notes.generated_at_ms,
     }));
     let mut json = serde_json::json!({
-        "version": 1, "meeting": meeting_row(meeting, now), "notes": notes,
+        "version": 1, "meeting": meeting_row(meeting, now, tags), "notes": notes,
         "entries": meeting.entries_in(range, now)?,
     });
     if range.is_bounded() {
@@ -510,17 +690,22 @@ fn chapters_json(meeting: &Meeting, now: u64) -> serde_json::Value {
 
 /// `show --chapter N --json`: the meeting, its chapter, and only that
 /// chapter's entries.
-fn meeting_chapter_json(meeting: &Meeting, number: usize, now: u64) -> Result<serde_json::Value> {
+fn meeting_chapter_json(
+    meeting: &Meeting,
+    number: usize,
+    now: u64,
+    tags: bool,
+) -> Result<serde_json::Value> {
     let view = meeting.chapter(number, now)?;
-    let mut json = meeting_json(meeting, OffsetRange::default(), now)?;
+    let mut json = meeting_json(meeting, OffsetRange::default(), now, tags)?;
     json["entries"] = serde_json::to_value(&view.entries)?;
     json["chapter"] = chapter_json(&view);
     Ok(json)
 }
 
-fn meeting_chapters_json(meeting: &Meeting, now: u64) -> serde_json::Value {
+fn meeting_chapters_json(meeting: &Meeting, now: u64, tags: bool) -> serde_json::Value {
     serde_json::json!({
-        "version": 1, "meeting": meeting_row(meeting, now),
+        "version": 1, "meeting": meeting_row(meeting, now, tags),
         "chapters": chapters_json(meeting, now),
         "refined": meeting.manifest.chapters_refined,
     })
@@ -543,12 +728,13 @@ fn meeting_list_json(
     scan: &crate::meeting::query::Scan,
     limit: usize,
     now: u64,
+    tags: bool,
 ) -> serde_json::Value {
     let rows: Vec<_> = scan
         .meetings
         .iter()
         .take(limit)
-        .map(|meeting| meeting_row(meeting, now))
+        .map(|meeting| meeting_row(meeting, now, tags))
         .collect();
     let skipped: Vec<_> = scan
         .skipped
@@ -560,23 +746,38 @@ fn meeting_list_json(
 
 pub fn meetings(command: &MeetingsCommand) -> Result<()> {
     let root = crate::app_paths::support_dir()?;
-    let library = Library::new(root.join("meetings"));
     let now = crate::desktop::events::now_ms();
-    let mut out = io::stdout().lock();
+    meetings_to(&root, command, now, tags::saved_on(), io::stdout().lock())
+}
+
+/// Runs `command` over `root`'s meetings; `tags` is whether Labs › Meeting
+/// tags is on.
+fn meetings_to(
+    root: &Path,
+    command: &MeetingsCommand,
+    now: u64,
+    tags: bool,
+    mut out: impl Write,
+) -> Result<()> {
+    let library = Library::new(root.join("meetings"));
     match command {
         MeetingsCommand::List(args) => {
+            if args.tag.is_some() {
+                require_tags(tags)?;
+            }
             let query = ListQuery {
                 since: args.since.clone(),
                 until: args.until.clone(),
                 query: None,
                 limit: args.limit as usize,
                 include_in_progress: true,
+                tag: args.tag.clone(),
             };
             if args.json {
                 let scan = library.list_matches(&query, now)?;
                 write_json(
                     &mut out,
-                    &meeting_list_json(&scan, args.limit as usize, now),
+                    &meeting_list_json(&scan, args.limit as usize, now, tags),
                 )
             } else {
                 write!(out, "{}", library.list(&query, now)?)?;
@@ -594,26 +795,25 @@ pub fn meetings(command: &MeetingsCommand) -> Result<()> {
             ..
         } => {
             let subtitles = SubtitleFormat::from_flags(*srt, *vtt);
-            if subtitles.is_some() {
-                require_subtitle_export(crate::labs::subtitle_export())?;
-            }
             let range = OffsetRange::parse(from.as_deref(), to.as_deref())?;
             let meeting = resolve(&library, id)?;
             if let Some(format) = subtitles {
+                let labels = Labels::by_track(&meeting.manifest.speakers);
                 let text = match chapter {
                     Some(number) => {
                         let view = meeting.chapter(*number, now)?;
-                        render_subtitles(view.entries.iter(), format)
+                        render_subtitles(view.entries.iter(), labels, format)
                     }
-                    None => render_subtitles(meeting.entries_in(range, now)?, format),
+                    None => render_subtitles(meeting.entries_in(range, now)?, labels, format),
                 };
                 write!(out, "{text}")?;
                 return Ok(());
             }
             match (chapter, *json) {
-                (Some(number), true) => {
-                    write_json(&mut out, &meeting_chapter_json(&meeting, *number, now)?)
-                }
+                (Some(number), true) => write_json(
+                    &mut out,
+                    &meeting_chapter_json(&meeting, *number, now, tags)?,
+                ),
                 (Some(number), false) => {
                     write!(
                         out,
@@ -622,7 +822,7 @@ pub fn meetings(command: &MeetingsCommand) -> Result<()> {
                     )?;
                     Ok(())
                 }
-                (None, true) => write_json(&mut out, &meeting_json(&meeting, range, now)?),
+                (None, true) => write_json(&mut out, &meeting_json(&meeting, range, now, tags)?),
                 (None, false) => {
                     write!(out, "{}", library.markdown(&meeting.id, range, now)?)?;
                     Ok(())
@@ -632,7 +832,7 @@ pub fn meetings(command: &MeetingsCommand) -> Result<()> {
         MeetingsCommand::Chapters { id, json } => {
             let meeting = resolve(&library, id)?;
             if *json {
-                write_json(&mut out, &meeting_chapters_json(&meeting, now))
+                write_json(&mut out, &meeting_chapters_json(&meeting, now, tags))
             } else {
                 write!(out, "{}", library.chapters(&meeting.id, now)?)?;
                 Ok(())
@@ -640,127 +840,82 @@ pub fn meetings(command: &MeetingsCommand) -> Result<()> {
         }
         MeetingsCommand::Search {
             query,
+            meeting,
             since,
             until,
             limit,
+            tag,
+            json,
         } => {
-            write!(
-                out,
-                "{}",
-                library.search(
-                    &SearchQuery {
-                        query: query.clone(),
-                        since: since.clone(),
-                        until: until.clone(),
-                        meeting_id: None,
-                        limit: *limit as usize,
-                        fuzzy: true,
-                        include_in_progress: true,
-                        vocabulary: crate::dictation::vocabulary::read_saved(&root),
-                    },
-                    now
-                )?
-            )?;
+            if tag.is_some() {
+                require_tags(tags)?;
+            }
+            let meeting_id = meeting
+                .as_deref()
+                .map(|id| resolve(&library, id).map(|found| found.id.clone()))
+                .transpose()?;
+            let query = SearchQuery {
+                query: query.clone(),
+                since: since.clone(),
+                until: until.clone(),
+                meeting_id,
+                limit: *limit as usize,
+                fuzzy: true,
+                include_in_progress: true,
+                vocabulary: crate::dictation::vocabulary::read_saved(root),
+                tag: tag.clone(),
+            };
+            if *json {
+                let matches = library.search_matches(&query, now)?;
+                return write_json(&mut out, &search_json(&matches, &query, now, tags));
+            }
+            write!(out, "{}", library.search(&query, now)?)?;
             Ok(())
+        }
+        MeetingsCommand::Tags(command) => {
+            require_tags(tags)?;
+            tags::run(&library, command, &mut out)
         }
         // `main` sends these to the running Hex.
         MeetingsCommand::Record { .. }
         | MeetingsCommand::Stop { .. }
-        | MeetingsCommand::CopyLast { .. } => Err(eyre!("this command needs the running Hex")),
-    }
-}
-
-/// A timed subtitle format for `hex meetings show --srt|--vtt`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SubtitleFormat {
-    Srt,
-    Vtt,
-}
-
-impl SubtitleFormat {
-    fn from_flags(srt: bool, vtt: bool) -> Option<Self> {
-        match (srt, vtt) {
-            (true, _) => Some(Self::Srt),
-            (false, true) => Some(Self::Vtt),
-            (false, false) => None,
+        | MeetingsCommand::CopyLast { .. }
+        | MeetingsCommand::Delete { .. }
+        | MeetingsCommand::Retranscribe { .. }
+        | MeetingsCommand::RestoreTranscript { .. } => {
+            Err(eyre!("this command needs the running Hex"))
         }
     }
 }
 
-/// Subtitle export is a Labs feature, refused before any meeting is read
-/// while its toggle is off.
-fn require_subtitle_export(on: bool) -> Result<()> {
-    if on {
-        Ok(())
-    } else {
-        Err(eyre!(
-            "Subtitle export is a Labs feature and is off. Turn it on with `hex labs on subtitle-export` or in Settings › Labs."
-        ))
-    }
-}
-
-/// One cue per transcript entry (a speaker turn), timed by the entry's
-/// offsets from the meeting's start and labelled You or Them.
-fn render_subtitles<'a>(
-    entries: impl IntoIterator<Item = &'a crate::meeting::TranscriptEntry>,
-    format: SubtitleFormat,
-) -> String {
-    let mut out = String::new();
-    if format == SubtitleFormat::Vtt {
-        out.push_str("WEBVTT\n\n");
-    }
-    let mut number = 0_usize;
-    for entry in entries {
-        let text = cue_text(&entry.text);
-        if text.is_empty() {
-            continue;
-        }
-        number += 1;
-        let start = entry.start_ms;
-        let end = entry.end_ms.max(start);
-        let speaker = entry.source.label();
-        match format {
-            SubtitleFormat::Srt => {
-                out.push_str(&format!(
-                    "{number}\n{} --> {}\n{speaker}: {text}\n\n",
-                    subtitle_time(start, ','),
-                    subtitle_time(end, ',')
-                ));
-            }
-            SubtitleFormat::Vtt => {
-                let text = text
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;");
-                out.push_str(&format!(
-                    "{} --> {}\n<v {speaker}>{text}\n\n",
-                    subtitle_time(start, '.'),
-                    subtitle_time(end, '.')
-                ));
-            }
-        }
-    }
-    out
-}
-
-/// The entry's text with blank lines and `-->` removed, so it can't end
-/// or break its cue.
-fn cue_text(text: &str) -> String {
-    text.replace("-->", "->")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// `HH:MM:SS,mmm` (SRT) or `HH:MM:SS.mmm` (VTT); hours grow past 99.
-fn subtitle_time(ms: u64, separator: char) -> String {
-    let hours = ms / 3_600_000;
-    let minutes = ms / 60_000 % 60;
-    let seconds = ms / 1_000 % 60;
-    let millis = ms % 1_000;
-    format!("{hours:02}:{minutes:02}:{seconds:02}{separator}{millis:03}")
+/// `hex meetings search --json`: the best `query.limit` matching passages.
+fn search_json(
+    matches: &SearchMatches,
+    query: &SearchQuery,
+    now: u64,
+    tags: bool,
+) -> serde_json::Value {
+    let hits: Vec<_> = matches
+        .hits
+        .iter()
+        .take(query.limit)
+        .map(|hit| {
+            serde_json::json!({
+                "meeting": meeting_row(&hit.meeting, now, tags),
+                "offset_ms": hit.offset_ms, "speaker": hit.speaker, "score": hit.score,
+                "snippet": hit.snippet, "matched": hit.matched,
+            })
+        })
+        .collect();
+    let skipped: Vec<_> = matches
+        .skipped
+        .iter()
+        .map(|item| serde_json::json!({"id": item.id, "reason": item.reason}))
+        .collect();
+    serde_json::json!({
+        "version": 1, "query": query.query, "meetings_searched": matches.searched,
+        "hits": hits, "skipped": skipped, "truncated": matches.hits.len() > query.limit,
+    })
 }
 
 fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {

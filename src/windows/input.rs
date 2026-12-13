@@ -10,31 +10,34 @@ use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SendInput, VK_CONTROL, VK_ESCAPE,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VkKeyScanW,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    MAPVK_VK_TO_CHAR, MapVirtualKeyW, SendInput, VK_CONTROL, VK_ESCAPE, VK_LMENU, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::app_settings::{HotkeyBinding, HotkeyKey, HotkeyModifiers, ModifierSide};
 use crate::audio::CaptureInstant;
+use crate::continuation::InputActivity;
+use crate::dictation::DictationFlavour;
 use crate::dictation::ShortcutMode;
 
-/// The focused application's executable stem (e.g. "chrome"), lowercased,
-/// for per-application dictation modes and history entries.
-pub fn foreground_process_stem() -> Option<String> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+mod activity;
+mod capsule;
+mod disposition;
+mod foreground;
+mod modifier_chord;
+mod modifiers;
+mod rearm;
+mod watchdog;
 
-    let window = unsafe { GetForegroundWindow() };
-    let path = window_process_path(window)?;
-    Some(path.file_stem()?.to_string_lossy().to_lowercase())
-}
+pub(crate) use self::activity::foreground_window;
+use self::disposition::Handled;
+use self::modifiers::{LeftControl, ModifierState, SideDownTimes, key_down};
 
 /// The executable of the process that owns `window`.
 pub fn window_process_path(
@@ -83,13 +86,16 @@ pub struct WindowsHotkey {
 }
 
 impl Default for WindowsHotkey {
+    /// Left Alt alone, as macOS defaults to Option (#2278). The left one
+    /// only: Windows sends AltGr as a synthesized Left Ctrl plus Right Alt,
+    /// and either Alt would press on every AltGr character.
     fn default() -> Self {
         Self {
-            control: Some(ModifierSide::Either),
+            control: None,
             windows: None,
-            alt: None,
+            alt: Some(ModifierSide::Left),
             shift: None,
-            key: Some("space".into()),
+            key: None,
         }
     }
 }
@@ -147,11 +153,13 @@ impl WindowsHotkey {
             .and_then(|number| number.parse::<u8>().ok())
             .is_some_and(|number| (1..=24).contains(&number));
         // Keys that type nothing may stand alone: function keys, mouse
-        // buttons, Menu, Pause, and Scroll Lock, and the navigation keys,
-        // which Settings allow alone only with Labs › Special keys alone.
+        // buttons, Menu, Pause, Scroll Lock, and Caps Lock. Navigation keys
+        // may also stand alone, but Settings gates those behind Labs ›
+        // Special keys alone.
         let types_nothing = function_key
             || HotkeyKey::mouse_number(key).is_some()
             || HotkeyKey::special_name(key)
+            || HotkeyKey::caps_lock_name(key)
             || HotkeyKey::navigation_name(key);
         if !types_nothing && modifier_count == 0 {
             return Err(eyre!(
@@ -197,7 +205,7 @@ enum Disposition {
 
 const EVENT_CAPACITY: usize = 16;
 const MAX_EVENT_DELAY_MS: u32 = 60_000;
-const DOUBLE_TAP_WINDOW_MS: u32 = 300;
+const DOUBLE_TAP_WINDOW_MS: u32 = crate::dictation::DOUBLE_TAP_WINDOW.as_millis() as u32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HotkeyAction {
@@ -205,6 +213,11 @@ pub enum HotkeyAction {
     Finish,
     Cancel,
     PasteLast,
+    /// Labs › Model switch shortcut: swap the dictation model with the saved
+    /// other one. It starts no capture.
+    ModelSwitch,
+    /// Labs › Meeting shortcut: start or stop recording a meeting.
+    Meeting,
     /// The Annotate key went down, and came up (`CaptureUp`).
     Capture,
     CaptureUp,
@@ -213,8 +226,9 @@ pub enum HotkeyAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HotkeyEvent {
     pub action: HotkeyAction,
-    /// Dictate without processing's shortcut owns the capture.
-    pub raw: bool,
+    /// The shortcut that started the capture: dictation, Dictate without
+    /// processing, Labs › Terminal paste, or Labs › Second dictation.
+    pub flavour: DictationFlavour,
     timestamp_ms: u32,
 }
 
@@ -244,6 +258,9 @@ impl HotkeyEvent {
 struct CallbackState {
     events: SyncSender<HotkeyEvent>,
     errors: mpsc::Sender<String>,
+    /// The user's own input since the listener started, which ends a paste
+    /// continuation.
+    activity: InputActivity,
     binding: WindowsHotkey,
     trigger_vk: Option<u32>,
     paste_last: Option<WindowsHotkey>,
@@ -252,6 +269,23 @@ struct CallbackState {
     raw: Option<WindowsHotkey>,
     raw_trigger_vk: Option<u32>,
     raw_trigger_down: bool,
+    /// Labs › Terminal paste shortcut, while the lab is on and it is bound.
+    terminal_paste: Option<WindowsHotkey>,
+    terminal_paste_trigger_vk: Option<u32>,
+    terminal_paste_trigger_down: bool,
+    /// Labs › Second dictation shortcut, while the lab is on and it is bound.
+    second: Option<WindowsHotkey>,
+    second_trigger_vk: Option<u32>,
+    second_trigger_down: bool,
+    /// Labs › Model switch shortcut, while the lab is on and it is bound.
+    model_switch: Option<WindowsHotkey>,
+    model_switch_vk: Option<u32>,
+    /// The model switch key went down while Hex held it; its release is ours.
+    model_switch_down: bool,
+    /// Labs › Meeting shortcut, while Meetings and the lab are on and bound.
+    meeting: Option<WindowsHotkey>,
+    meeting_vk: Option<u32>,
+    meeting_down: bool,
     annotate: Option<WindowsHotkey>,
     annotate_trigger_vk: Option<u32>,
     annotate_trigger_down: bool,
@@ -262,7 +296,12 @@ struct CallbackState {
     cancel_vk: Option<u32>,
     /// The cancel key went down while Hex held it; its release is ours too.
     cancel_down: bool,
+    /// When the capture started, and a cancel press waiting for its second.
+    cancel_confirm: crate::dictation::cancel_confirm::CancelConfirm,
     modifiers: ModifierState,
+    /// The same read with AltGr's synthesized Left Ctrl still counted, which
+    /// a binding with a key has always seen (`ModifierState::holds`).
+    raw_modifiers: ModifierState,
     side_down: SideDownTimes,
     trigger_down: bool,
     paste_trigger_down: bool,
@@ -278,131 +317,106 @@ struct CallbackState {
     mask_release: bool,
 }
 
-#[derive(Default)]
-struct CaptureState {
-    active: bool,
-    locked: bool,
-    second_tap: bool,
-    recording: bool,
-    last_release_ms: Option<u32>,
-    /// Every press acts as the second tap of a double-tap: releasing it
-    /// locks the capture, and the next press finishes it.
-    toggle: bool,
-    /// The raw shortcut, not the dictation one, owns this capture (or the
-    /// last one).
-    raw: bool,
-}
+mod capture;
+mod commands;
+mod hold_through;
 
-impl CaptureState {
-    /// Whether the other shortcut owns a capture in progress.
-    fn owned_by_other(&self, raw: bool) -> bool {
-        self.raw != raw && (self.active || self.locked)
+use self::capture::{Capture, CaptureState};
+
+impl CallbackState {
+    /// Whether the chord's modifiers are down: the masked view, and, while
+    /// AltGr's synthesized Left Ctrl is the only one down, the Ctrl a
+    /// modifier-only AltGr-layout recording made of it
+    /// (`ModifierState::holds`).
+    fn holds(&self, binding: &WindowsHotkey) -> bool {
+        self.modifiers.holds(binding, &self.raw_modifiers)
     }
 
-    /// Hands an idle capture to one shortcut; a tap of the other one never
-    /// counts toward its double tap.
-    fn claim(&mut self, raw: bool) {
-        if self.raw != raw && !self.active && !self.locked {
-            self.raw = raw;
-            self.last_release_ms = None;
-        }
+    /// [`CallbackState::holds`] for "a modifier the chord requires is still
+    /// down", which keeps a discarded chord from re-pressing.
+    fn holds_any_required(&self, binding: &WindowsHotkey) -> bool {
+        self.modifiers
+            .holds_any_required(binding, &self.raw_modifiers)
     }
 
-    fn press(
+    /// Dictate without processing, Labs › Terminal paste, and Labs › Second
+    /// dictation: each key held, locked, and finished like the dictation
+    /// key, owning the capture it starts. `None` when the key is not its
+    /// trigger.
+    fn second_dictation(
         &mut self,
-        double_tap_enabled: bool,
-        double_tap_only: bool,
-        timestamp_ms: u32,
-    ) -> Option<HotkeyAction> {
-        if self.locked {
-            self.locked = false;
-            self.recording = false;
-            self.last_release_ms = None;
-            return Some(HotkeyAction::Finish);
-        }
-        if self.active {
+        vk: u32,
+        is_down: bool,
+        is_up: bool,
+        time: u32,
+        flavour: DictationFlavour,
+    ) -> Option<Disposition> {
+        let (trigger_vk, binding) = match flavour {
+            DictationFlavour::Raw => (self.raw_trigger_vk, self.raw.as_ref()),
+            DictationFlavour::TerminalPaste => {
+                (self.terminal_paste_trigger_vk, self.terminal_paste.as_ref())
+            }
+            DictationFlavour::Second => (self.second_trigger_vk, self.second.as_ref()),
+            DictationFlavour::Normal => return None,
+        };
+        let trigger_down = self.second_trigger_down(flavour);
+        let matches = binding.is_some_and(|binding| self.holds(binding));
+        let triggered = trigger_vk == Some(vk)
+            && (trigger_down
+                || (is_down && !self.dirty && !self.capture.owned_by_other(flavour) && matches));
+        if !triggered {
             return None;
         }
-        self.active = true;
-        let double_tapped = self
-            .last_release_ms
-            .take()
-            .is_some_and(|released| timestamp_ms.wrapping_sub(released) < DOUBLE_TAP_WINDOW_MS);
-        self.second_tap = self.toggle || (double_tap_enabled && double_tapped);
-        if double_tap_only && !self.second_tap {
-            // Double-tap-only: the first tap arms the window silently;
-            // recording waits for the second tap.
-            self.recording = false;
-            return None;
+        let menu = binding.is_some_and(WindowsHotkey::holds_menu_modifier);
+        let required_down = binding.is_some_and(|binding| self.holds_any_required(binding));
+        // Every key-down of the trigger masks its menu modifier's release,
+        // auto-repeats included: `process_button` clears the flag on each
+        // non-modifier key-down before this runs, and a held capture over
+        // the repeat delay must not leak a bare Alt/Win release. Dictation
+        // and Paste Last do the same before their first-press checks.
+        self.mask_release |= is_down && menu;
+        if is_down && !trigger_down {
+            self.set_second_trigger_down(flavour, true);
+            self.capture.claim(flavour);
+            let was_locked = self.capture.is_locked();
+            if let Some(action) =
+                self.capture
+                    .press(self.double_tap_enabled, self.double_tap_only, time)
+            {
+                if was_locked {
+                    self.dirty = true;
+                }
+                send_event(self, action, time);
+            }
+        } else if is_up && trigger_down {
+            self.set_second_trigger_down(flavour, false);
+            if let Some(action) = self.capture.release(self.double_tap_enabled, time) {
+                send_event(self, action, time);
+            }
+            if self.dirty && !required_down {
+                self.dirty = false;
+            }
         }
-        self.recording = true;
-        Some(HotkeyAction::Start)
+        Some(Disposition::Suppress)
     }
 
-    fn release(&mut self, double_tap_enabled: bool, timestamp_ms: u32) -> Option<HotkeyAction> {
-        if !self.active {
-            return None;
+    fn second_trigger_down(&self, flavour: DictationFlavour) -> bool {
+        match flavour {
+            DictationFlavour::Raw => self.raw_trigger_down,
+            DictationFlavour::TerminalPaste => self.terminal_paste_trigger_down,
+            DictationFlavour::Second => self.second_trigger_down,
+            DictationFlavour::Normal => false,
         }
-        self.active = false;
-        if self.second_tap {
-            self.second_tap = false;
-            self.locked = true;
-            self.last_release_ms = None;
-            return None;
-        }
-        self.last_release_ms = double_tap_enabled.then_some(timestamp_ms);
-        if !self.recording {
-            // Releasing an armed-but-silent first tap emits nothing.
-            return None;
-        }
-        self.recording = false;
-        Some(HotkeyAction::Finish)
     }
 
-    /// Another key joined a held modifier-only shortcut: it was a chord
-    /// meant for another application. Only a recording capture reports
-    /// it, since a bare cancel also cancels the newest unfinished job.
-    fn interrupt(&mut self) -> Option<HotkeyAction> {
-        if !self.active {
-            return None;
+    fn set_second_trigger_down(&mut self, flavour: DictationFlavour, down: bool) {
+        match flavour {
+            DictationFlavour::Raw => self.raw_trigger_down = down,
+            DictationFlavour::TerminalPaste => self.terminal_paste_trigger_down = down,
+            DictationFlavour::Second => self.second_trigger_down = down,
+            DictationFlavour::Normal => {}
         }
-        let recording = self.recording;
-        self.active = false;
-        self.second_tap = false;
-        self.recording = false;
-        self.last_release_ms = None;
-        recording.then_some(HotkeyAction::Cancel)
     }
-
-    /// Whether Toggle's cancel shortcut is Hex's now: only while a toggled
-    /// capture records, so the key stays with every app otherwise.
-    fn wants_cancel(&self) -> bool {
-        self.toggle && (self.active || self.locked)
-    }
-
-    fn cancel(&mut self) -> Option<HotkeyAction> {
-        if !self.active && !self.locked {
-            return None;
-        }
-        self.active = false;
-        self.locked = false;
-        self.second_tap = false;
-        self.recording = false;
-        self.last_release_ms = None;
-        Some(HotkeyAction::Cancel)
-    }
-}
-
-#[derive(Default)]
-struct ModifierState {
-    left_control: bool,
-    right_control: bool,
-    left_windows: bool,
-    right_windows: bool,
-    left_alt: bool,
-    right_alt: bool,
-    left_shift: bool,
-    right_shift: bool,
 }
 
 static CALLBACK_STATE: Mutex<Option<CallbackState>> = Mutex::new(None);
@@ -431,10 +445,33 @@ pub(crate) fn set_capture_inhibited(inhibited: bool) {
         state.trigger_down = false;
         state.paste_trigger_down = false;
         state.raw_trigger_down = false;
+        state.terminal_paste_trigger_down = false;
+        state.second_trigger_down = false;
+        // The hook passes every key while inhibited, so a release during the
+        // capture never reaches these flags: left set, the next press would
+        // read as that release and be swallowed (#3253).
+        state.model_switch_down = false;
+        state.meeting_down = false;
+        state.cancel_down = false;
+        state.drawing_escape_down = false;
+        state.mask_release = false;
+        if std::mem::take(&mut state.annotate_trigger_down) {
+            send_event(state, HotkeyAction::CaptureUp, now);
+        }
         if let Some(action) = state.capture.cancel() {
             send_event(state, action, now);
         }
     }
+}
+
+/// Whether a dictation shortcut is held down now: a newer capture owns the
+/// modifiers a pending paste waits on.
+pub(crate) fn dictation_held() -> bool {
+    CALLBACK_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .is_some_and(|state| state.capture.is_down())
 }
 
 /// Whether this app owns the foreground window; chord capture only
@@ -459,6 +496,9 @@ pub(crate) fn app_is_foreground() -> bool {
 pub struct WindowsHotkeyMonitor {
     pub events: Receiver<HotkeyEvent>,
     pub errors: Receiver<String>,
+    /// The user's own input since the listener started; the hooks
+    /// invalidate it, and a paste reads its revision.
+    pub activity: InputActivity,
     thread_id: u32,
     worker: Option<JoinHandle<()>>,
 }
@@ -466,11 +506,17 @@ pub struct WindowsHotkeyMonitor {
 impl WindowsHotkeyMonitor {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
+        activity: InputActivity,
         binding: WindowsHotkey,
         paste_last: Option<WindowsHotkey>,
         raw: Option<WindowsHotkey>,
+        terminal_paste: Option<WindowsHotkey>,
+        second: Option<WindowsHotkey>,
+        model_switch: Option<WindowsHotkey>,
+        meeting: Option<WindowsHotkey>,
         annotate: Option<WindowsHotkey>,
         cancel: Option<WindowsHotkey>,
+        cancel_any_mode: bool,
         double_tap_enabled: bool,
         double_tap_only: bool,
         shortcut_mode: ShortcutMode,
@@ -485,6 +531,11 @@ impl WindowsHotkeyMonitor {
         let trigger_vk = binding.key.as_deref().map(virtual_key).transpose()?;
         let paste_trigger_vk = chord_virtual_key(paste_last.as_ref(), "Paste Last")?;
         let raw_trigger_vk = chord_virtual_key(raw.as_ref(), "Dictate without processing")?;
+        let terminal_paste_trigger_vk =
+            chord_virtual_key(terminal_paste.as_ref(), "Terminal paste shortcut")?;
+        let second_trigger_vk = chord_virtual_key(second.as_ref(), "Second dictation shortcut")?;
+        let model_switch_vk = chord_virtual_key(model_switch.as_ref(), "Model switch shortcut")?;
+        let meeting_vk = chord_virtual_key(meeting.as_ref(), "Meeting shortcut")?;
         let annotate_trigger_vk = chord_virtual_key(annotate.as_ref(), "Annotate")?;
         let label = binding.label();
         let (event_sender, events) = mpsc::sync_channel(EVENT_CAPACITY);
@@ -493,6 +544,7 @@ impl WindowsHotkeyMonitor {
         let state = CallbackState {
             events: event_sender,
             errors: error_sender,
+            activity: activity.clone(),
             binding,
             trigger_vk,
             paste_last,
@@ -500,6 +552,18 @@ impl WindowsHotkeyMonitor {
             raw,
             raw_trigger_vk,
             raw_trigger_down: false,
+            terminal_paste,
+            terminal_paste_trigger_vk,
+            terminal_paste_trigger_down: false,
+            second,
+            second_trigger_vk,
+            second_trigger_down: false,
+            model_switch,
+            model_switch_vk,
+            model_switch_down: false,
+            meeting,
+            meeting_vk,
+            meeting_down: false,
             annotate,
             annotate_trigger_vk,
             annotate_trigger_down: false,
@@ -507,16 +571,19 @@ impl WindowsHotkeyMonitor {
             cancel,
             cancel_vk,
             cancel_down: false,
+            cancel_confirm: Default::default(),
             modifiers: ModifierState::default(),
+            raw_modifiers: ModifierState::default(),
             side_down: SideDownTimes::default(),
             trigger_down: false,
             paste_trigger_down: false,
             double_tap_enabled,
             double_tap_only,
             share_trigger,
-            capture: CaptureState {
-                toggle: shortcut_mode == ShortcutMode::Toggle,
-                ..CaptureState::default()
+            capture: {
+                let mut capture = CaptureState::new(shortcut_mode == ShortcutMode::Toggle);
+                capture.set_cancel_any_mode(cancel_any_mode);
+                capture
             },
             dirty: false,
             mask_release: false,
@@ -531,6 +598,7 @@ impl WindowsHotkeyMonitor {
         Ok(Self {
             events,
             errors,
+            activity,
             thread_id,
             worker: Some(worker),
         })
@@ -573,6 +641,7 @@ fn run_hook(mut initial: CallbackState, ready: SyncSender<Result<u32, String>>) 
     }
     let errors = initial.errors.clone();
     initial.modifiers = ModifierState::current();
+    initial.raw_modifiers = ModifierState::read(key_down);
     {
         let mut state = CALLBACK_STATE
             .lock()
@@ -584,25 +653,22 @@ fn run_hook(mut initial: CallbackState, ready: SyncSender<Result<u32, String>>) 
         *state = Some(initial);
     }
 
-    let hook =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), ptr::null_mut(), 0) };
-    if hook.is_null() {
+    let hooks = rearm::KeyboardHooks::install();
+    if hooks.keyboard().is_null() {
+        let error = std::io::Error::last_os_error();
+        hooks.uninstall();
         CALLBACK_STATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
         let _ = ready.send(Err(format!(
-            "could not install the Windows keyboard hook: {}",
-            std::io::Error::last_os_error()
+            "could not install the Windows keyboard hook: {error}"
         )));
         return;
     }
-    let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), ptr::null_mut(), 0) };
-    if mouse.is_null() {
+    if hooks.mouse().is_null() {
         let error = std::io::Error::last_os_error();
-        unsafe {
-            UnhookWindowsHookEx(hook);
-        }
+        hooks.uninstall();
         CALLBACK_STATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -613,10 +679,7 @@ fn run_hook(mut initial: CallbackState, ready: SyncSender<Result<u32, String>>) 
         return;
     }
     if ready.send(Ok(thread_id)).is_err() {
-        unsafe {
-            UnhookWindowsHookEx(hook);
-            UnhookWindowsHookEx(mouse);
-        }
+        hooks.uninstall();
         CALLBACK_STATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -636,11 +699,9 @@ fn run_hook(mut initial: CallbackState, ready: SyncSender<Result<u32, String>>) 
             ));
             break;
         }
+        rearm::KeyboardHooks::on_message(&message);
     }
-    unsafe {
-        UnhookWindowsHookEx(hook);
-        UnhookWindowsHookEx(mouse);
-    }
+    hooks.uninstall();
     CALLBACK_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -648,6 +709,7 @@ fn run_hook(mut initial: CallbackState, ready: SyncSender<Result<u32, String>>) 
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    watchdog::stamp_keyboard();
     if code != HC_ACTION as i32 {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
@@ -660,6 +722,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if event.dwExtraInfo == HEX_INJECTED {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
+    let left_control = LeftControl::of(event.vkCode, event.scanCode);
+    // Before anything else: the recorder's hook may be the only one running,
+    // and both must know what AltGr sent.
+    modifiers::note_left_control(left_control, is_down);
     let vk = track_numpad(event, is_down).unwrap_or(event.vkCode);
     // Injected keys carry whatever time their sender gave them, so they
     // are stamped with the time the hook sees them.
@@ -668,7 +734,17 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     } else {
         event.time
     };
-    match process_button(vk, is_down, time) {
+    // The capture capsule's keys, once no shortcut of Hex's claimed them (#2113).
+    let handled = capsule::settle(
+        process_button(vk, left_control, is_down, time, key_down),
+        event.vkCode,
+        event.scanCode,
+        is_down,
+    );
+    if handled.ends_continuation(is_down, ModifierState::is_modifier(vk), event.dwExtraInfo) {
+        activity::invalidate();
+    }
+    match handled.disposition {
         Disposition::Pass => unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) },
         Disposition::Suppress => 1,
         Disposition::Mask if replay_masked_release(event) => 1,
@@ -743,16 +819,26 @@ fn mouse_message(message: u32, data: u32) -> Option<(u32, bool)> {
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    watchdog::stamp();
     if code == HC_ACTION as i32 {
         // SAFETY: Windows supplies a live MSLLHOOKSTRUCT for this callback.
         let event = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         if crate::capture_host::wants_input() {
             report_pointer(wparam as u32, event);
         }
-        if let Some((vk, down)) = mouse_message(wparam as u32, event.mouseData)
-            && process_button(vk, down, event.time) != Disposition::Pass
-        {
-            return 1;
+        // A press may fold the capsule's list or search; the click still lands (#2113).
+        capsule::press(wparam as u32);
+        if let Some((vk, down)) = mouse_message(wparam as u32, event.mouseData) {
+            // A mouse event settles stale Left Ctrl bits too: a release can
+            // land on another desktop and never reach the keyboard hook.
+            modifiers::note_left_control(LeftControl::Other, down);
+            let handled = process_button(vk, LeftControl::Other, down, event.time, key_down);
+            if handled.ends_continuation(down, false, event.dwExtraInfo) {
+                activity::invalidate();
+            }
+            if handled.disposition != Disposition::Pass {
+                return 1;
+            }
         }
     }
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
@@ -836,32 +922,60 @@ fn held_modifiers() -> scrawl_capture::hosted_input::Modifiers {
 }
 
 // Both low-level hooks feed exactly the same capture and suppression rules.
-fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
+// `key_held` is the asynchronous key state the event is judged against, which
+// a test cannot make physical, so it arrives here as a lookup.
+fn process_button(
+    vk: u32,
+    left_control: LeftControl,
+    is_down: bool,
+    time: u32,
+    key_held: impl Fn(u16) -> bool,
+) -> Handled {
     let is_up = !is_down;
     let mut suppressed = false;
+    let mut trigger = false;
     let mut mask = false;
     {
         let mut guard = CALLBACK_STATE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(state) = guard.as_mut() {
+            // AltGr's synthesized Left Ctrl is no real Ctrl: it stays out of
+            // chord state and matching, and still reaches the app in front,
+            // where it makes AltGr type.
+            if left_control == LeftControl::AltGr {
+                return Handled::PASS;
+            }
             // The hook never sees a release that lands on another desktop,
             // such as the Windows key of Win+L or the modifiers of
             // Ctrl+Alt+Delete, so tracked modifiers stayed held after
-            // unlocking and Ctrl+Space no longer matched. Re-read them on
+            // unlocking and the shortcut no longer matched. Re-read them on
             // every event: the asynchronous key state does not include this
             // event yet, so `update` applies it on top.
-            state.modifiers = ModifierState::current();
+            let read = ModifierState::read(key_held);
+            let altgr_only = modifiers::altgr_only();
+            state.raw_modifiers = read;
+            state.modifiers = read.without_altgr(altgr_only);
             let modifier_event = state.modifiers.update(vk, is_down);
+            state.raw_modifiers.update(vk, is_down);
             state.side_down.update(vk, is_down, time);
             // During a chord capture the hook only tracks modifier state;
             // it neither triggers actions nor suppresses keys, so the
             // capture can observe every key through GetAsyncKeyState.
             if CAPTURE_INHIBIT.load(Ordering::Relaxed) {
                 state.mask_release = false;
-                return Disposition::Pass;
+                return Handled::PASS;
             }
-            if !modifier_event && is_down {
+            // A click joining a held modifier-only dictation past its chord
+            // window is no chord: recording goes on, and Alt's release stays
+            // masked so it never opens the menu bar of the app in front.
+            let held_click = is_down
+                && hold_through::is_mouse_button(vk)
+                && state.trigger_vk.is_none()
+                && state.capture.is_down()
+                && state.capture.flavour().normal()
+                && state.capture.holds_past_chord_window(time);
+            if !modifier_event && is_down && !held_click {
                 state.mask_release = false;
             }
             // A dictation shortcut's modifiers are down and its key may
@@ -869,11 +983,16 @@ fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
             // now, so the HUD shows at once rather than after them (#1229).
             if modifier_event
                 && is_down
-                && !state.capture.active
-                && [Some(&state.binding), state.raw.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|binding| state.modifiers.matches(binding))
+                && !state.capture.is_down()
+                && [
+                    Some(&state.binding),
+                    state.raw.as_ref(),
+                    state.terminal_paste.as_ref(),
+                    state.second.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|binding| state.holds(binding))
             {
                 rune::warm_gpu_with(
                     crate::rune_hud::Painter::FEATURES,
@@ -886,13 +1005,12 @@ fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
             let annotate_event = state.annotate_trigger_vk == Some(vk)
                 && (state.annotate_trigger_down
                     || (is_down
-                        && !state.capture.active
-                        && !state.capture.locked
+                        && state.capture.is_idle()
                         && !state.dirty
                         && state
                             .annotate
                             .as_ref()
-                            .is_some_and(|binding| state.modifiers.matches(binding))));
+                            .is_some_and(|binding| state.holds(binding))));
             if annotate_event {
                 state.mask_release |= is_down && holds_menu(state.annotate.as_ref());
                 if is_down && !state.annotate_trigger_down {
@@ -902,93 +1020,69 @@ fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
                     state.annotate_trigger_down = false;
                     send_event(state, HotkeyAction::CaptureUp, time);
                 }
-                return Disposition::Suppress;
+                return Handled::own(Disposition::Suppress);
             }
-            // Toggle's cancel key discards the recording. Hex takes it only
-            // while a toggled capture records, and keeps its repeats and
-            // release, so the app in front never acts on it.
+            // Toggle's cancel key discards the recording, and Labs › Cancel
+            // in any mode takes it in every trigger mode. Hex takes it only
+            // while a capture records, and keeps its repeats and release, so
+            // the app in front never acts on it. A held capture matches it by
+            // its key alone, as the trigger's modifiers are still down.
             let cancel_event = state.cancel_vk == Some(vk)
                 && (state.cancel_down
                     || (is_down
                         && state.capture.wants_cancel()
-                        && state
-                            .cancel
-                            .as_ref()
-                            .is_some_and(|binding| state.modifiers.matches(binding))));
+                        && (state.capture.cancel_by_key()
+                            || state
+                                .cancel
+                                .as_ref()
+                                .is_some_and(|binding| state.holds(binding)))));
             if cancel_event {
                 if is_down && !state.cancel_down {
                     state.cancel_down = true;
-                    if let Some(action) = state.capture.cancel() {
+                    // A long capture's first press asks and keeps recording.
+                    let cancels = state
+                        .cancel_confirm
+                        .press_with_notice(std::time::Instant::now());
+                    if let Some(action) = cancels.then(|| state.capture.cancel()).flatten() {
+                        watchdog::note_cancelled();
                         send_event(state, action, time);
                     }
                 } else if is_up {
                     state.cancel_down = false;
                 }
-                return Disposition::Suppress;
+                return Handled::own(Disposition::Suppress);
             }
             // Escape stops Annotate's drawing, never its recording, when no
             // dictation takes it.
             if vk == u32::from(VK_ESCAPE)
-                && !state.capture.active
-                && !state.capture.locked
+                && state.capture.is_idle()
                 && (state.drawing_escape_down || (is_down && crate::capture_host::exit_drawing()))
             {
                 state.drawing_escape_down = is_down;
-                return Disposition::Suppress;
+                return Handled::own(Disposition::Suppress);
             }
-            // Dictate without processing: a key chord, held, locked, and
-            // finished like the dictation key, owning the capture it starts.
-            let raw_event = state.raw_trigger_vk == Some(vk)
-                && (state.raw_trigger_down
-                    || (is_down
-                        && !state.dirty
-                        && !state.capture.owned_by_other(true)
-                        && state
-                            .raw
-                            .as_ref()
-                            .is_some_and(|binding| state.modifiers.matches(binding))));
-            if raw_event {
-                state.mask_release |= is_down && holds_menu(state.raw.as_ref());
-                if is_down && !state.raw_trigger_down {
-                    state.raw_trigger_down = true;
-                    state.capture.claim(true);
-                    let was_locked = state.capture.locked;
-                    if let Some(action) =
-                        state
-                            .capture
-                            .press(state.double_tap_enabled, state.double_tap_only, time)
-                    {
-                        if was_locked {
-                            state.dirty = true;
-                        }
-                        send_event(state, action, time);
-                    }
-                } else if is_up && state.raw_trigger_down {
-                    state.raw_trigger_down = false;
-                    if let Some(action) = state.capture.release(state.double_tap_enabled, time) {
-                        send_event(state, action, time);
-                    }
-                    if state.dirty
-                        && !state
-                            .raw
-                            .as_ref()
-                            .is_some_and(|binding| state.modifiers.any_required_down(binding))
-                    {
-                        state.dirty = false;
-                    }
+            // Dictate without processing, Labs › Terminal paste, and Labs ›
+            // Second dictation: key chords held, locked, and finished like the
+            // dictation key, each owning the capture it starts.
+            for flavour in [
+                DictationFlavour::Raw,
+                DictationFlavour::TerminalPaste,
+                DictationFlavour::Second,
+            ] {
+                if let Some(disposition) = state.second_dictation(vk, is_down, is_up, time, flavour)
+                {
+                    return Handled::own(disposition);
                 }
-                return Disposition::Suppress;
             }
             let paste_event = state.paste_trigger_vk == Some(vk)
                 && (state.paste_trigger_down
                     || (is_down
-                        && !state.capture.active
-                        && !state.capture.locked
+                        && state.capture.is_idle()
                         && !state.dirty
                         && state
                             .paste_last
                             .as_ref()
-                            .is_some_and(|binding| state.modifiers.matches(binding))));
+                            .is_some_and(|binding| state.holds(binding))));
             if paste_event {
                 suppressed = true;
                 state.mask_release |= is_down && holds_menu(state.paste_last.as_ref());
@@ -998,18 +1092,67 @@ fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
                 } else if is_up {
                     state.paste_trigger_down = false;
                 }
+            } else if state.model_switch_vk == Some(vk)
+                && (state.model_switch_down
+                    || (is_down
+                        && state
+                            .model_switch
+                            .as_ref()
+                            .is_some_and(|binding| state.holds(binding))))
+            {
+                // Labs › Model switch shortcut: its key is Hex's whatever
+                // records, so a modifier it shares with a modifier-only
+                // dictation never reaches the app as a chord. The swap itself
+                // waits until no capture records.
+                suppressed = true;
+                state.mask_release |= is_down && holds_menu(state.model_switch.as_ref());
+                if is_down && !state.model_switch_down {
+                    state.model_switch_down = true;
+                    if state.capture.is_idle() && !state.dirty {
+                        send_event(state, HotkeyAction::ModelSwitch, time);
+                    }
+                } else if is_up {
+                    state.model_switch_down = false;
+                }
+            } else if state.meeting_vk == Some(vk)
+                && (state.meeting_down
+                    || (is_down
+                        && state
+                            .meeting
+                            .as_ref()
+                            .is_some_and(|binding| state.holds(binding))))
+            {
+                suppressed = true;
+                state.mask_release |= is_down && holds_menu(state.meeting.as_ref());
+                if is_down && !state.meeting_down {
+                    state.meeting_down = true;
+                    if !state.dirty {
+                        if state.trigger_vk.is_none()
+                            && state.capture.is_down()
+                            && state.capture.flavour().normal()
+                            && let Some(action) = state.capture.interrupt()
+                        {
+                            send_event(state, action, time);
+                        }
+                        if state.capture.is_idle() {
+                            send_event(state, HotkeyAction::Meeting, time);
+                        }
+                    }
+                } else if is_up {
+                    state.meeting_down = false;
+                }
             } else if state.trigger_vk == Some(vk) {
                 if is_down {
                     if state.trigger_down {
                         suppressed = !state.share_trigger;
                     } else if !state.dirty
-                        && !state.capture.owned_by_other(false)
-                        && state.modifiers.matches(&state.binding)
+                        && !state.capture.owned_by_other(DictationFlavour::Normal)
+                        && state.holds(&state.binding)
                     {
                         state.trigger_down = true;
                         suppressed = !state.share_trigger;
-                        state.capture.claim(false);
-                        let was_locked = state.capture.locked;
+                        state.capture.claim(DictationFlavour::Normal);
+                        let was_locked = state.capture.is_locked();
                         if let Some(action) = state.capture.press(
                             state.double_tap_enabled,
                             state.double_tap_only,
@@ -1021,6 +1164,11 @@ fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
                             send_event(state, action, time);
                         }
                     }
+                    // The key is Hex's own only once the shortcut fired: Labs
+                    // › Share shortcut lets it reach the app, and a bare press
+                    // of it without the shortcut's modifiers is the user
+                    // typing, which ends a paste continuation.
+                    trigger = state.trigger_down;
                     if suppressed && state.binding.holds_menu_modifier() {
                         state.mask_release = true;
                     }
@@ -1030,20 +1178,26 @@ fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
                     if let Some(action) = state.capture.release(state.double_tap_enabled, time) {
                         send_event(state, action, time);
                     }
-                    if state.dirty && !state.modifiers.any_required_down(&state.binding) {
+                    if state.dirty && !state.holds_any_required(&state.binding) {
                         state.dirty = false;
                     }
                 }
             } else if vk == u32::from(VK_ESCAPE) {
-                // Escape ends no dictation, not even as a chord: it reaches
-                // the app (#786).
+                watchdog::escape_reached_app(state, is_down);
             } else if !modifier_event {
                 // A key or button joining a held modifier-only shortcut makes
-                // a chord meant for another application, such as Alt+Tab.
+                // a chord meant for another application, such as Alt+Tab,
+                // unless Labs › Hold through other keys keeps the long hold
+                // and leaves the key to the app in front. A click past the
+                // chord window always keeps it, as on macOS (#3481).
                 if is_down
+                    && !held_click
                     && state.trigger_vk.is_none()
-                    && state.capture.active
-                    && !state.capture.raw
+                    && state.capture.is_down()
+                    && state.capture.flavour().normal()
+                    && !state
+                        .capture
+                        .holds_through_joining_keys(crate::labs::hold_through_keys(), time)
                 {
                     state.dirty = true;
                     if let Some(action) = state.capture.interrupt() {
@@ -1055,73 +1209,24 @@ fn process_button(vk: u32, is_down: bool, time: u32) -> Disposition {
                     && state.mask_release
                     && matches!(vk as u16, VK_LMENU | VK_RMENU | VK_MENU | VK_LWIN | VK_RWIN)
                 {
+                    // Only a swallowed key or a modifier-only shortcut Hex
+                    // kept arms the mask; Labs › Share shortcut leaves the
+                    // latter unarmed, so Alt alone still reaches the app.
                     state.mask_release = false;
-                    mask = !state.share_trigger;
+                    mask = true;
                 }
-                if state.trigger_vk.is_none()
-                    && state.capture.locked
-                    && !state.capture.raw
-                    && !state.dirty
-                    && is_down
-                    && state.modifiers.matches(&state.binding)
-                    && state.side_down.together(&state.binding)
-                {
-                    // Only a modifier-only shortcut finishes on a modifier
-                    // press. A key chord such as Ctrl+Space finishes on its
-                    // key, so resting a finger on Ctrl never ends a locked
-                    // or toggled capture.
-                    if let Some(action) =
-                        state
-                            .capture
-                            .press(state.double_tap_enabled, state.double_tap_only, time)
-                    {
-                        state.dirty = true;
-                        send_event(state, action, time);
-                    }
-                } else if state.capture.active
-                    && !state.capture.raw
-                    && !state.modifiers.matches(&state.binding)
-                {
-                    if let Some(action) = state.capture.release(state.double_tap_enabled, time) {
-                        state.dirty = state.modifiers.any_required_down(&state.binding);
-                        send_event(state, action, time);
-                    }
-                } else if state.trigger_vk.is_none()
-                    && !state.capture.active
-                    && !state.capture.locked
-                    && !state.dirty
-                    && is_down
-                    && state.modifiers.matches(&state.binding)
-                    && state.side_down.together(&state.binding)
-                {
-                    state.capture.claim(false);
-                    if let Some(action) =
-                        state
-                            .capture
-                            .press(state.double_tap_enabled, state.double_tap_only, time)
-                    {
-                        send_event(state, action, time);
-                    }
-                }
-                if is_down
-                    && state.binding.masks_release()
-                    && state.modifiers.matches(&state.binding)
-                {
-                    state.mask_release = true;
-                }
-                if state.dirty && !state.modifiers.any_required_down(&state.binding) {
-                    state.dirty = false;
-                }
+                state.modifier_chord(vk, is_down, time);
             }
         }
     }
-    if mask {
+    let disposition = if mask {
         Disposition::Mask
     } else if suppressed {
         Disposition::Suppress
     } else {
         Disposition::Pass
-    }
+    };
+    Handled::new(disposition, trigger)
 }
 
 /// A swallowed key leaves this chord's Alt or Windows alone (#1254).
@@ -1130,9 +1235,18 @@ fn holds_menu(binding: Option<&WindowsHotkey>) -> bool {
 }
 
 fn send_event(state: &mut CallbackState, action: HotkeyAction, timestamp_ms: u32) {
+    match action {
+        HotkeyAction::Start => state.cancel_confirm.started(std::time::Instant::now()),
+        HotkeyAction::Finish | HotkeyAction::Cancel => state.cancel_confirm.ended(),
+        HotkeyAction::PasteLast
+        | HotkeyAction::ModelSwitch
+        | HotkeyAction::Meeting
+        | HotkeyAction::Capture
+        | HotkeyAction::CaptureUp => {}
+    }
     match state.events.try_send(HotkeyEvent {
         action,
-        raw: state.capture.raw,
+        flavour: state.capture.flavour(),
         timestamp_ms,
     }) {
         Ok(()) => crate::windows::dictation::wake(),
@@ -1145,137 +1259,6 @@ fn send_event(state: &mut CallbackState, action: HotkeyAction, timestamp_ms: u32
     }
 }
 
-impl ModifierState {
-    fn current() -> Self {
-        Self::read(key_down)
-    }
-
-    fn read(key_down: impl Fn(u16) -> bool) -> Self {
-        Self {
-            left_control: key_down(VK_LCONTROL),
-            right_control: key_down(VK_RCONTROL),
-            left_windows: key_down(VK_LWIN),
-            right_windows: key_down(VK_RWIN),
-            left_alt: key_down(VK_LMENU),
-            right_alt: key_down(VK_RMENU),
-            left_shift: key_down(VK_LSHIFT),
-            right_shift: key_down(VK_RSHIFT),
-        }
-    }
-
-    fn update(&mut self, key: u32, is_down: bool) -> bool {
-        match key as u16 {
-            VK_LCONTROL => self.left_control = is_down,
-            VK_RCONTROL => self.right_control = is_down,
-            VK_CONTROL => {
-                self.left_control = is_down;
-                self.right_control = false;
-            }
-            VK_LWIN => self.left_windows = is_down,
-            VK_RWIN => self.right_windows = is_down,
-            VK_LMENU => self.left_alt = is_down,
-            VK_RMENU => self.right_alt = is_down,
-            VK_MENU => {
-                self.left_alt = is_down;
-                self.right_alt = false;
-            }
-            VK_LSHIFT => self.left_shift = is_down,
-            VK_RSHIFT => self.right_shift = is_down,
-            VK_SHIFT => {
-                self.left_shift = is_down;
-                self.right_shift = false;
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    /// Exactly the chord's modifier keys are down: a side alone, both sides
-    /// only for `Both`, and either side (or both) for `Either`.
-    fn matches(&self, binding: &WindowsHotkey) -> bool {
-        side_matches(binding.control, self.left_control, self.right_control)
-            && side_matches(binding.windows, self.left_windows, self.right_windows)
-            && side_matches(binding.alt, self.left_alt, self.right_alt)
-            && side_matches(binding.shift, self.left_shift, self.right_shift)
-    }
-
-    fn any_required_down(&self, binding: &WindowsHotkey) -> bool {
-        (binding.control.is_some() && (self.left_control || self.right_control))
-            || (binding.windows.is_some() && (self.left_windows || self.right_windows))
-            || (binding.alt.is_some() && (self.left_alt || self.right_alt))
-            || (binding.shift.is_some() && (self.left_shift || self.right_shift))
-    }
-}
-
-fn side_matches(side: Option<ModifierSide>, left: bool, right: bool) -> bool {
-    match side {
-        None => !left && !right,
-        Some(ModifierSide::Either) => left || right,
-        Some(ModifierSide::Left) => left && !right,
-        Some(ModifierSide::Right) => right && !left,
-        Some(ModifierSide::Both) => left && right,
-    }
-}
-
-/// The sided modifier keys, left then right for each modifier.
-const SIDE_KEYS: [u16; 8] = [
-    VK_LCONTROL,
-    VK_RCONTROL,
-    VK_LWIN,
-    VK_RWIN,
-    VK_LMENU,
-    VK_RMENU,
-    VK_LSHIFT,
-    VK_RSHIFT,
-];
-
-/// When each sided modifier key went down, in hook time (ms), for chords
-/// that hold both sides of one modifier.
-#[derive(Default)]
-struct SideDownTimes([Option<u32>; 8]);
-
-impl SideDownTimes {
-    fn update(&mut self, vk: u32, is_down: bool, time: u32) {
-        // A side-less modifier code reads as the left key, as `ModifierState`.
-        let vk = match vk as u16 {
-            VK_CONTROL => VK_LCONTROL,
-            VK_MENU => VK_LMENU,
-            VK_SHIFT => VK_LSHIFT,
-            vk => vk,
-        };
-        if let Some(index) = SIDE_KEYS.iter().position(|&key| key == vk) {
-            if is_down {
-                // Auto-repeat keeps the first press.
-                self.0[index].get_or_insert(time);
-            } else {
-                self.0[index] = None;
-            }
-        }
-    }
-
-    /// Both keys of each `Both` modifier went down within
-    /// `BOTH_SIDES_WINDOW`, in either order; true for every other chord.
-    fn together(&self, binding: &WindowsHotkey) -> bool {
-        let window = crate::dictation::BOTH_SIDES_WINDOW.as_millis() as u32;
-        [binding.control, binding.windows, binding.alt, binding.shift]
-            .into_iter()
-            .enumerate()
-            .filter(|(_, side)| *side == Some(ModifierSide::Both))
-            .all(
-                |(index, _)| match (self.0[2 * index], self.0[2 * index + 1]) {
-                    (Some(left), Some(right)) => {
-                        left.wrapping_sub(right).min(right.wrapping_sub(left)) <= window
-                    }
-                    _ => false,
-                },
-            )
-    }
-}
-
-fn key_down(key: u16) -> bool {
-    unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
-}
-
 mod chord;
 
 pub(crate) use chord::{ChordCapture, ChordPoll, NumpadWatch};
@@ -1283,6 +1266,9 @@ pub(crate) use chord::{ChordCapture, ChordPoll, NumpadWatch};
 /// Numpad Enter's code in a binding: Enter's virtual key with the extended
 /// flag, which no virtual key of its own names.
 const NUMPAD_ENTER: u32 = 0x100 | VK_RETURN as u32;
+
+/// Caps Lock's virtual key.
+const VK_CAPITAL: u16 = 0x14;
 
 /// The numpad key a keyboard hook last saw go down and not yet up, by its
 /// `num` code, for the chord capture: polled key state can't tell Numpad 1
@@ -1345,7 +1331,7 @@ fn numpad_key(event: &KBDLLHOOKSTRUCT) -> Option<u32> {
 /// [`virtual_key`] accepts (letters, digits, function keys, and the
 /// layout's punctuation are scanned separately). Numpad keys are named
 /// `num 1`, `num *`, ...: their own keys, not the top row's.
-const CAPTURE_NAMED_KEYS: [(u16, &str); 45] = [
+const CAPTURE_NAMED_KEYS: [(u16, &str); 46] = [
     (VK_SPACE, "space"),
     (VK_RETURN, "enter"),
     (VK_TAB, "tab"),
@@ -1362,6 +1348,10 @@ const CAPTURE_NAMED_KEYS: [(u16, &str); 45] = [
     (0x28, "down"),
     (0x13, "pause"),
     (0x91, "scroll lock"),
+    // The recorder reads Caps Lock from its hook, which keeps the press
+    // (`chord::CAPS_LOCK_DOWN`); a shortcut on it keeps every press it fires
+    // on, so the lock never flips.
+    (VK_CAPITAL, "caps lock"),
     (0x5D, "menu"),
     // The punctuation keys, by their layout-independent virtual keys; the
     // keycap shows what each types on the active layout (`keycap_label`).
@@ -1457,6 +1447,7 @@ pub(crate) fn virtual_key(key: &str) -> Result<u32> {
         "return" => u32::from(VK_RETURN),
         "escape" => u32::from(VK_ESCAPE),
         "num enter" => NUMPAD_ENTER,
+        name if HotkeyKey::caps_lock_name(name) => u32::from(VK_CAPITAL),
         name if HotkeyKey::special_name(name) && name != "menu" && name != "pause" => 0x91,
         "page_up" => 0x21,
         "page_down" => 0x22,
@@ -1492,7 +1483,157 @@ fn single_character(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL;
+
     use super::*;
+
+    mod chords;
+
+    #[test]
+    fn a_shared_shortcut_trigger_does_not_end_a_paste_continuation() {
+        // Labs › Share shortcut lets the dictation trigger's key reach the
+        // app, and its press is Hex's own key, not typing between dictations.
+        assert!(Handled::PASS.ends_continuation(true, false, 0));
+        assert!(!Handled::own(Disposition::Pass).ends_continuation(true, false, 0));
+        // A swallowed trigger never reaches the app, so it ends nothing either.
+        assert!(!Handled::own(Disposition::Suppress).ends_continuation(true, false, 0));
+        // A modifier-only trigger's press is part of the shortcut's chord.
+        let control = u32::from(VK_LCONTROL);
+        assert!(!Handled::PASS.ends_continuation(true, ModifierState::is_modifier(control), 0));
+        // Hex's own synthetic paste or chord carries its marker.
+        assert!(!Handled::PASS.ends_continuation(true, false, HEX_INJECTED));
+    }
+
+    /// A key chord, Ctrl+Space, for the tests that drive a trigger key; the
+    /// default is one modifier alone.
+    fn ctrl_space() -> WindowsHotkey {
+        WindowsHotkey {
+            control: Some(ModifierSide::Either),
+            windows: None,
+            alt: None,
+            shift: None,
+            key: Some("space".into()),
+        }
+    }
+
+    /// One test at a time drives the hook's process-wide [`CALLBACK_STATE`].
+    /// Nextest gives every test its own process, but plain `cargo test` runs
+    /// them as threads, and these tests install, drive, and clear the same
+    /// state.
+    static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds [`STATE_LOCK`] for a test that touches [`CALLBACK_STATE`].
+    pub(super) fn state_lock() -> std::sync::MutexGuard<'static, ()> {
+        STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The hook's state machine as the keyboard hook installs it, for one
+    /// keyed binding; the caller drives events through
+    /// [`process_button`], whose `key_held` lookup stands in for the physical
+    /// modifiers a test cannot press.
+    fn callback_state(binding: WindowsHotkey, share_trigger: bool) -> Receiver<HotkeyEvent> {
+        let (state, receiver) = callback_state_value(binding, share_trigger);
+        *CALLBACK_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(state);
+        receiver
+    }
+
+    /// [`callback_state`] without the listener's global: a test that drives
+    /// the watchdog's heal directly must not compete with its peers.
+    fn callback_state_value(
+        binding: WindowsHotkey,
+        share_trigger: bool,
+    ) -> (CallbackState, Receiver<HotkeyEvent>) {
+        let (events, receiver) = mpsc::sync_channel(EVENT_CAPACITY);
+        let (errors, _unread) = mpsc::channel();
+        let state = CallbackState {
+            events,
+            errors,
+            activity: InputActivity::default(),
+            binding,
+            trigger_vk: Some(u32::from(VK_SPACE)),
+            paste_last: None,
+            paste_trigger_vk: None,
+            raw: None,
+            raw_trigger_vk: None,
+            raw_trigger_down: false,
+            terminal_paste: None,
+            terminal_paste_trigger_vk: None,
+            terminal_paste_trigger_down: false,
+            second: None,
+            second_trigger_vk: None,
+            second_trigger_down: false,
+            model_switch: None,
+            model_switch_vk: None,
+            model_switch_down: false,
+            meeting: None,
+            meeting_vk: None,
+            meeting_down: false,
+            annotate: None,
+            annotate_trigger_vk: None,
+            annotate_trigger_down: false,
+            drawing_escape_down: false,
+            cancel: None,
+            cancel_vk: None,
+            cancel_down: false,
+            cancel_confirm: Default::default(),
+            modifiers: ModifierState::default(),
+            raw_modifiers: ModifierState::default(),
+            side_down: SideDownTimes::default(),
+            trigger_down: false,
+            paste_trigger_down: false,
+            double_tap_enabled: false,
+            double_tap_only: false,
+            share_trigger,
+            capture: CaptureState::default(),
+            dirty: false,
+            mask_release: false,
+        };
+        (state, receiver)
+    }
+
+    #[test]
+    fn a_bare_trigger_key_ends_a_paste_continuation_but_the_shortcut_does_not() {
+        let _state = state_lock();
+        let space = u32::from(VK_SPACE);
+        let ctrl_held = |key: u16| key == VK_LCONTROL;
+
+        // Labs › Share shortcut: Ctrl+Space reaches the app in front, and
+        // since Hex's shortcut fired, its press is Hex's key, not typing.
+        let events = callback_state(ctrl_space(), true);
+        let handled = process_button(space, LeftControl::Other, true, 1_000, ctrl_held);
+        assert_eq!(handled.disposition, Disposition::Pass);
+        assert!(!handled.ends_continuation(true, false, 0));
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::Start)
+        );
+
+        // A bare Space without the shortcut's Ctrl is the user typing: it
+        // reaches the app, starts nothing, and ends the continuation.
+        let events = callback_state(ctrl_space(), true);
+        let handled = process_button(space, LeftControl::Other, true, 2_000, |_| false);
+        assert_eq!(handled.disposition, Disposition::Pass);
+        assert!(handled.ends_continuation(true, false, 0));
+        assert!(events.try_recv().is_err());
+
+        // Sharing off, the shortcut's press is swallowed before it can end
+        // anything.
+        let events = callback_state(ctrl_space(), false);
+        let handled = process_button(space, LeftControl::Other, true, 3_000, ctrl_held);
+        assert_eq!(handled.disposition, Disposition::Suppress);
+        assert!(!handled.ends_continuation(true, false, 0));
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::Start)
+        );
+
+        CALLBACK_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
 
     #[test]
     fn numpad_pause_and_scroll_lock_round_trip_through_saved_settings() {
@@ -1507,6 +1648,11 @@ mod tests {
         assert_ne!(virtual_key("num 1").unwrap(), virtual_key("1").unwrap());
         assert_eq!(HotkeyKey::named("num *").label, "Num *");
         assert_eq!(HotkeyKey::named("scroll lock").label, "Scroll Lock");
+        // Caps Lock, however `hex settings` spells it.
+        for name in ["caps lock", "capslock", "caps_lock", "Caps Lock"] {
+            assert_eq!(virtual_key(name).unwrap(), u32::from(VK_CAPITAL), "{name}");
+            assert_eq!(HotkeyKey::named(name).label, "Caps Lock");
+        }
     }
 
     #[test]
@@ -1545,7 +1691,8 @@ mod tests {
         assert!(alone("pause").validate().is_ok());
         assert!(alone("scroll lock").validate().is_ok());
         assert!(alone("menu").validate().is_ok());
-        // Settings gate these behind Labs › Special keys alone.
+        assert!(alone("caps lock").validate().is_ok());
+        // Settings gate navigation keys behind Labs › Special keys alone.
         assert!(alone("home").validate().is_ok());
         assert!(alone("num 5").validate().is_err());
         let control = WindowsHotkey {
@@ -1603,10 +1750,39 @@ mod tests {
     }
 
     #[test]
-    fn default_binding_is_ctrl_space() {
+    fn default_binding_is_left_alt_alone() {
         let binding = WindowsHotkey::default();
-        assert_eq!(binding.label(), "Ctrl+Space");
+        assert_eq!(binding.label(), "Alt");
+        assert_eq!(binding.alt, Some(ModifierSide::Left));
+        assert_eq!(binding.key, None);
         assert!(binding.validate().is_ok());
+        assert!(
+            binding.masks_release(),
+            "Alt alone opens the menu bar, so its release is masked"
+        );
+        // AltGr sends the Right Alt: the default must not press on it, or
+        // every AltGr character would start and cancel a dictation.
+        let altgr = ModifierState {
+            left_control: true,
+            right_alt: true,
+            ..ModifierState::default()
+        };
+        assert!(!altgr.without_altgr(true).holds(&binding, &altgr));
+        let either_alt = WindowsHotkey {
+            alt: Some(ModifierSide::Either),
+            ..binding.clone()
+        };
+        assert!(
+            altgr.without_altgr(true).holds(&either_alt, &altgr),
+            "either side would press on AltGr, which is why the default is left only"
+        );
+        // Left Alt is the default's alone: the right side does not press it.
+        let mut left = ModifierState::default();
+        left.update(u32::from(VK_LMENU), true);
+        assert!(left.matches(&binding));
+        let mut right = ModifierState::default();
+        right.update(u32::from(VK_RMENU), true);
+        assert!(!right.matches(&binding));
     }
 
     #[test]
@@ -1738,7 +1914,10 @@ mod tests {
             alt_space.holds_menu_modifier(),
             "a swallowed key leaves Alt alone, so its release is masked (#1254)"
         );
-        assert!(!WindowsHotkey::default().holds_menu_modifier());
+        assert!(
+            !right_control.holds_menu_modifier(),
+            "Ctrl alone opens nothing, so its release is never masked"
+        );
 
         let mut held = ModifierState::default();
         held.update(u32::from(VK_RMENU), true);
@@ -1752,8 +1931,158 @@ mod tests {
                 alt: Some(ModifierSide::Right),
                 ..none
             }),
-            "AltGr's added Left Ctrl is not Right Alt alone"
+            "a real Left Ctrl is not Right Alt alone"
         );
+    }
+
+    #[test]
+    fn altgr_left_ctrl_is_no_ctrl_for_a_right_alt_shortcut() {
+        let none = WindowsHotkey {
+            control: None,
+            windows: None,
+            alt: None,
+            shift: None,
+            key: None,
+        };
+        let right_alt = WindowsHotkey {
+            alt: Some(ModifierSide::Right),
+            ..none.clone()
+        };
+        // AltGr on a layout that has it: Windows sends a synthesized Left
+        // Ctrl (scan code 0x21D) just before the Right Alt (0x38). A real
+        // Left Ctrl is 0x1D.
+        assert_eq!(
+            LeftControl::of(u32::from(VK_LCONTROL), 0x21D),
+            LeftControl::AltGr
+        );
+        assert_eq!(
+            LeftControl::of(u32::from(VK_LCONTROL), 0x1D),
+            LeftControl::Real
+        );
+        assert_eq!(
+            LeftControl::of(u32::from(VK_RMENU), 0x38),
+            LeftControl::Other,
+            "keys that are not a Left Ctrl"
+        );
+
+        // The async key state reports the synthesized Ctrl; the masked read,
+        // which the listener resyncs from and the recorder polls, drops it.
+        let altgr = ModifierState {
+            left_control: true,
+            right_alt: true,
+            ..ModifierState::default()
+        };
+        let held = altgr.without_altgr(true);
+        assert!(!held.left_control && held.right_alt);
+        assert!(held.matches(&right_alt));
+        assert!(
+            !altgr.without_altgr(false).matches(&right_alt),
+            "a real Left Ctrl is a Ctrl"
+        );
+    }
+
+    #[test]
+    fn an_altgr_recorded_control_option_still_fires() {
+        let none = WindowsHotkey {
+            control: None,
+            windows: None,
+            alt: None,
+            shift: None,
+            key: None,
+        };
+        let right_alt = WindowsHotkey {
+            alt: Some(ModifierSide::Right),
+            ..none.clone()
+        };
+        // What `recorded_sides` stored on an AltGr layout before AltGr's Ctrl
+        // was ignored: both modifiers held, their sides left open.
+        let recorded = WindowsHotkey {
+            control: Some(ModifierSide::Either),
+            alt: Some(ModifierSide::Either),
+            windows: None,
+            shift: None,
+            key: None,
+        };
+        let altgr = ModifierState {
+            left_control: true,
+            right_alt: true,
+            ..ModifierState::default()
+        };
+        let masked = altgr.without_altgr(true);
+
+        // Right Alt alone fires on AltGr, and so does the older recording:
+        // one view drops the Ctrl, the other counts it, and either matches.
+        assert!(masked.holds(&right_alt, &altgr));
+        assert!(!masked.matches(&recorded), "the masked view has no Ctrl");
+        assert!(masked.holds(&recorded, &altgr));
+        assert!(masked.holds_any_required(&recorded, &altgr));
+        assert!(masked.holds_any_required(&right_alt, &altgr));
+
+        // A real Left Ctrl + Right Alt is a chord: Right Alt alone is not
+        // down, and only the binding that names Ctrl is.
+        let real = altgr.without_altgr(false);
+        assert!(!real.holds(&right_alt, &altgr));
+        assert!(real.holds(&recorded, &altgr));
+        assert!(
+            !masked.holds(&recorded, &masked),
+            "with no AltGr read, the masked view alone has the last word"
+        );
+    }
+
+    #[test]
+    fn a_key_chord_on_altgr_is_not_alt_with_that_key() {
+        let chord =
+            |control: Option<ModifierSide>, alt: Option<ModifierSide>, key: &str| WindowsHotkey {
+                control,
+                windows: None,
+                alt,
+                shift: None,
+                key: Some(key.into()),
+            };
+        let either = Some(ModifierSide::Either);
+        let alt_v = chord(None, either, "v");
+        let control_alt_v = chord(either, either, "v");
+        let control_alt_right_v = chord(either, Some(ModifierSide::Right), "v");
+        let control_alt_f9 = chord(either, either, "f9");
+        let altgr = ModifierState {
+            left_control: true,
+            right_alt: true,
+            ..ModifierState::default()
+        };
+        let masked = altgr.without_altgr(true);
+        // AltGr+V types `@` on AltGr layouts (#1964): it must press neither
+        // an Alt+V nor a Ctrl+Alt+V shortcut, so the key reaches the app.
+        assert!(!masked.holds(&alt_v, &altgr));
+        assert!(!masked.holds(&control_alt_v, &altgr));
+        assert!(!masked.holds(&control_alt_right_v, &altgr));
+        assert!(!masked.holds_any_required(&control_alt_v, &altgr));
+        // A key that types nothing keeps its chord: AltGr+F9 still presses
+        // Ctrl+Alt+F9, as a recording made of it always has.
+        assert!(masked.holds(&control_alt_f9, &altgr));
+        assert!(masked.holds_any_required(&control_alt_f9, &altgr));
+
+        // A real Left Ctrl with Right Alt is a Ctrl chord, and so is Left
+        // Ctrl with Left Alt: the recorded chord presses on either.
+        let real_ctrl_right_alt = altgr.without_altgr(false);
+        assert!(real_ctrl_right_alt.holds(&control_alt_v, &real_ctrl_right_alt));
+        let left_ctrl_left_alt = ModifierState {
+            left_control: true,
+            left_alt: true,
+            ..ModifierState::default()
+        };
+        assert!(left_ctrl_left_alt.holds(&control_alt_v, &left_ctrl_left_alt));
+        // A chord that names Right Alt needs it: Left Alt is not Right Alt.
+        assert!(!left_ctrl_left_alt.holds(&control_alt_right_v, &left_ctrl_left_alt));
+
+        // Right Alt alone still fires on AltGr (#1950).
+        let right_alt = WindowsHotkey {
+            control: None,
+            windows: None,
+            alt: Some(ModifierSide::Right),
+            shift: None,
+            key: None,
+        };
+        assert!(masked.holds(&right_alt, &altgr));
     }
 
     #[test]
@@ -1761,7 +2090,8 @@ mod tests {
         let mut state = CaptureState::default();
         assert_eq!(state.press(true, false, 100), Some(HotkeyAction::Start));
         assert_eq!(state.interrupt(), Some(HotkeyAction::Cancel));
-        assert!(!state.active && !state.locked);
+        assert!(state.is_idle());
+        assert!(!state.holds_through_joining_keys(true, 2_000));
         assert_eq!(state.release(true, 150), None, "its release is spent");
         // The armed first tap of double-tap-only records nothing, so it
         // reports nothing: a bare cancel would cancel the newest job.
@@ -1769,29 +2099,26 @@ mod tests {
         assert_eq!(state.interrupt(), None);
         assert_eq!(state.press(true, true, 1_100), None, "no double tap");
         // A locked capture is not held, so typing never ends it.
-        let mut locked = CaptureState {
-            toggle: true,
-            ..CaptureState::default()
-        };
+        let mut locked = CaptureState::new(true);
         locked.press(true, false, 100);
         locked.release(true, 140);
         assert_eq!(locked.interrupt(), None);
-        assert!(locked.locked);
+        assert!(locked.is_locked());
     }
 
     #[test]
     fn a_release_missed_while_locked_does_not_block_the_shortcut() {
         let binding = WindowsHotkey::default();
-        // Win+L: the hook saw Windows go down, then the lock screen took
-        // its release, so tracking events alone leaves it held.
+        // Win+L: the hook saw the Windows key go down, then the lock screen
+        // took its release, so tracking events alone leaves it held.
         let mut tracked = ModifierState::default();
         tracked.update(u32::from(VK_LWIN), true);
-        tracked.update(u32::from(VK_LCONTROL), true);
+        tracked.update(u32::from(VK_LMENU), true);
         assert!(!tracked.matches(&binding));
         // After unlocking, the system reports every key up before this
-        // Ctrl press, which `update` then applies.
+        // Alt press, which `update` then applies.
         let mut synced = ModifierState::read(|_| false);
-        synced.update(u32::from(VK_LCONTROL), true);
+        synced.update(u32::from(VK_LMENU), true);
         assert!(synced.matches(&binding));
     }
 
@@ -1821,7 +2148,7 @@ mod tests {
     fn event_delay_is_subtracted_from_the_audio_timeline() {
         let event = HotkeyEvent {
             action: HotkeyAction::Finish,
-            raw: false,
+            flavour: DictationFlavour::Normal,
             timestamp_ms: 1_000,
         };
         let captured = CaptureInstant::from_nanos(10_000_000_000);
@@ -1835,7 +2162,7 @@ mod tests {
     fn tick_count_wraparound_keeps_a_short_delay() {
         let event = HotkeyEvent {
             action: HotkeyAction::Start,
-            raw: false,
+            flavour: DictationFlavour::Normal,
             timestamp_ms: u32::MAX - 4,
         };
         let captured = CaptureInstant::from_nanos(1_000_000_000);
@@ -1850,7 +2177,7 @@ mod tests {
         for timestamp_ms in [1_010, 1_000u32.wrapping_sub(MAX_EVENT_DELAY_MS + 1)] {
             let event = HotkeyEvent {
                 action: HotkeyAction::Start,
-                raw: false,
+                flavour: DictationFlavour::Normal,
                 timestamp_ms,
             };
             assert_eq!(
@@ -1867,9 +2194,9 @@ mod tests {
         assert_eq!(state.release(true, 140), Some(HotkeyAction::Finish));
         assert_eq!(state.press(true, false, 250), Some(HotkeyAction::Start));
         assert_eq!(state.release(true, 290), None);
-        assert!(state.locked);
+        assert!(state.is_locked());
         assert_eq!(state.press(true, false, 500), Some(HotkeyAction::Finish));
-        assert!(!state.locked);
+        assert!(state.is_idle());
     }
 
     #[test]
@@ -1880,8 +2207,7 @@ mod tests {
         state.press(true, false, 200);
         state.release(true, 220);
         assert_eq!(state.cancel(), Some(HotkeyAction::Cancel));
-        assert!(!state.active);
-        assert!(!state.locked);
+        assert!(state.is_idle());
     }
 
     #[test]
@@ -1891,7 +2217,7 @@ mod tests {
         assert_eq!(state.release(false, 120), Some(HotkeyAction::Finish));
         assert_eq!(state.press(false, false, 200), Some(HotkeyAction::Start));
         assert_eq!(state.release(false, 220), Some(HotkeyAction::Finish));
-        assert!(!state.locked);
+        assert!(!state.is_locked());
     }
 
     #[test]
@@ -1905,32 +2231,80 @@ mod tests {
         assert_eq!(state.release(true, 2_040), None);
         assert_eq!(state.press(true, true, 2_150), Some(HotkeyAction::Start));
         assert_eq!(state.release(true, 2_190), None);
-        assert!(state.locked);
+        assert!(state.is_locked());
         // The next press finishes the locked capture.
         assert_eq!(state.press(true, true, 3_000), Some(HotkeyAction::Finish));
-        assert!(!state.locked);
+        assert!(state.is_idle());
+    }
+
+    #[test]
+    fn command_capture_finishes_on_the_first_physical_press_in_either_mode() {
+        for toggle in [false, true] {
+            for flavour in [DictationFlavour::Normal, DictationFlavour::Raw] {
+                let mut state = CaptureState::new(toggle);
+                state.start_command(flavour);
+                assert!(state.is_recording());
+                assert_eq!(state.wants_cancel(), toggle);
+                assert!(!state.owned_by_other(flavour));
+                assert_eq!(state.press(true, false, 100), Some(HotkeyAction::Finish));
+                assert_eq!(state.release(true, 150), None);
+                assert!(!state.wants_cancel());
+                assert!(!state.is_recording());
+            }
+        }
+    }
+
+    #[test]
+    fn command_start_during_a_physical_hold_does_not_orphan_the_release() {
+        let mut state = CaptureState::default();
+        assert_eq!(state.press(true, false, 100), Some(HotkeyAction::Start));
+        state.start_command(DictationFlavour::Normal);
+        assert!(state.is_down() && state.is_recording() && !state.is_locked());
+        assert_eq!(
+            state.release(true, 500),
+            Some(HotkeyAction::Finish),
+            "releasing the held shortcut still finishes the capture"
+        );
+        assert!(state.is_idle());
+    }
+
+    #[test]
+    fn command_stop_clears_a_physical_hold_without_a_second_finish() {
+        let mut state = CaptureState::default();
+        assert_eq!(state.press(true, false, 100), Some(HotkeyAction::Start));
+        assert_eq!(state.cancel(), Some(HotkeyAction::Cancel));
+        assert_eq!(state.release(true, 150), None);
+        assert_eq!(state.press(true, false, 200), Some(HotkeyAction::Start));
+        assert_eq!(state.release(true, 250), Some(HotkeyAction::Finish));
+    }
+
+    #[test]
+    fn command_capture_cancels_without_leaving_the_hook_locked() {
+        let mut state = CaptureState::new(true);
+        state.start_command(DictationFlavour::Normal);
+        assert!(state.wants_cancel());
+        assert_eq!(state.cancel(), Some(HotkeyAction::Cancel));
+        assert!(!state.wants_cancel());
+        assert_eq!(state.press(false, false, 100), Some(HotkeyAction::Start));
     }
 
     #[test]
     fn toggle_mode_starts_on_a_press_and_finishes_on_the_next() {
         for (double_tap_enabled, double_tap_only) in [(false, false), (true, false), (true, true)] {
-            let mut state = CaptureState {
-                toggle: true,
-                ..CaptureState::default()
-            };
+            let mut state = CaptureState::new(true);
             assert_eq!(
                 state.press(double_tap_enabled, double_tap_only, 100),
                 Some(HotkeyAction::Start)
             );
             // Releasing keeps recording, however long the press was.
             assert_eq!(state.release(double_tap_enabled, 140), None);
-            assert!(state.locked);
+            assert!(state.is_locked());
             assert_eq!(
                 state.press(double_tap_enabled, double_tap_only, 5_000),
                 Some(HotkeyAction::Finish)
             );
             assert_eq!(state.release(double_tap_enabled, 5_050), None);
-            assert!(!state.active && !state.locked);
+            assert!(state.is_idle());
             // The next press starts a fresh capture, not a double tap.
             assert_eq!(
                 state.press(double_tap_enabled, double_tap_only, 5_100),
@@ -1939,31 +2313,137 @@ mod tests {
         }
     }
 
+    /// A keyless chord whose release never arrived: Toggle locks exactly as
+    /// its release would, Hold finishes, and a chord still holds while a
+    /// required modifier is down leaves it alone.
+    #[test]
+    fn a_keyless_chord_whose_release_never_arrived_resynchronizes() {
+        let binding = WindowsHotkey {
+            control: None,
+            windows: Some(ModifierSide::Either),
+            alt: Some(ModifierSide::Either),
+            shift: None,
+            key: None,
+        };
+
+        // Hold: both modifiers still report down, so the chord is held.
+        let (mut state, events) = callback_state_value(binding.clone(), false);
+        assert_eq!(
+            state.capture.press(false, false, 1_000),
+            Some(HotkeyAction::Start)
+        );
+        state.mask_release = true;
+        assert!(!watchdog::heal(&mut state, 2_000, |key| key == VK_LMENU || key == VK_LWIN));
+        assert!(state.capture.is_down() && !state.dirty && state.mask_release);
+        assert!(events.try_recv().is_err());
+
+        // Windows is up and Alt still down: the release arrived, and the
+        // capture stays dirty until Alt comes up, as the normal path does.
+        assert!(watchdog::heal(&mut state, 2_000, |key| key == VK_LMENU));
+        assert!(!state.mask_release);
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::Finish)
+        );
+        assert!(!state.capture.is_down() && state.dirty);
+
+        // Toggle: the lost release locks, and the next press finishes.
+        let (mut state, events) = callback_state_value(binding, false);
+        state.capture = CaptureState::new(true);
+        assert_eq!(
+            state.capture.press(false, false, 1_000),
+            Some(HotkeyAction::Start)
+        );
+        state.mask_release = true;
+        assert!(watchdog::heal(&mut state, 2_000, |_| false));
+        assert!(!state.capture.is_down() && state.capture.is_locked() && !state.mask_release);
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            state.capture.press(false, false, 3_000),
+            Some(HotkeyAction::Finish)
+        );
+    }
+
+    /// The release heal leaves alone what it does not own: a chord with a
+    /// key, another shortcut's capture, and an idle capture.
+    #[test]
+    fn the_release_heal_leaves_other_captures_alone() {
+        let (mut keyed, events) = callback_state_value(ctrl_space(), false);
+        assert_eq!(
+            keyed.capture.press(false, false, 1_000),
+            Some(HotkeyAction::Start)
+        );
+        assert!(!watchdog::heal(&mut keyed, 2_000, |_| false));
+        assert!(keyed.capture.is_down());
+        assert!(events.try_recv().is_err());
+
+        let keyless = WindowsHotkey {
+            control: None,
+            windows: Some(ModifierSide::Either),
+            alt: None,
+            shift: None,
+            key: None,
+        };
+        let (mut other, events) = callback_state_value(keyless, false);
+        other.capture.claim(DictationFlavour::Raw);
+        assert_eq!(
+            other.capture.press(false, false, 1_000),
+            Some(HotkeyAction::Start)
+        );
+        assert!(!watchdog::heal(&mut other, 2_000, |_| false));
+        assert!(other.capture.is_down());
+        assert!(events.try_recv().is_err());
+
+        let (mut idle, events) = callback_state_value(WindowsHotkey::default(), false);
+        assert!(!watchdog::heal(&mut idle, 2_000, |_| false));
+        assert!(!idle.capture.is_down());
+        assert!(events.try_recv().is_err());
+    }
+
+    /// Labs › Stop phrase ends only a hands-free capture, as the shortcut's
+    /// finishing press would; a held press records on.
+    #[test]
+    fn a_stop_phrase_finishes_only_a_hands_free_capture() {
+        let mut idle = CaptureState::default();
+        assert!(!idle.finish_hands_free());
+
+        // A held press is speech, not a finish.
+        let mut held = CaptureState::default();
+        assert_eq!(held.press(true, false, 100), Some(HotkeyAction::Start));
+        assert!(!held.finish_hands_free());
+        assert!(held.is_down() && held.is_recording());
+
+        // A Toggle press released locks, and the phrase ends that capture.
+        let mut locked = CaptureState::new(true);
+        assert_eq!(locked.press(true, false, 100), Some(HotkeyAction::Start));
+        assert_eq!(locked.release(true, 140), None);
+        assert!(locked.is_locked());
+        assert!(locked.finish_hands_free());
+        assert!(locked.is_idle());
+        assert!(!locked.finish_hands_free(), "a capture finishes once");
+        // The next press starts a fresh capture, as after a finishing press.
+        assert_eq!(locked.press(true, false, 5_000), Some(HotkeyAction::Start));
+    }
+
     #[test]
     fn inhibiting_shortcuts_cancels_a_toggled_capture() {
-        let mut state = CaptureState {
-            toggle: true,
-            ..CaptureState::default()
-        };
+        let mut state = CaptureState::new(true);
         state.press(true, false, 100);
         state.release(true, 120);
         assert_eq!(state.cancel(), Some(HotkeyAction::Cancel));
-        assert!(!state.active && !state.locked);
+        assert!(state.is_idle());
     }
 
     /// Toggle's cancel key is Hex's only while a toggled capture records:
     /// held or locked, never idle, and never in Hold mode.
     #[test]
     fn cancel_is_wanted_only_while_a_toggled_capture_records() {
-        let mut state = CaptureState {
-            toggle: true,
-            ..CaptureState::default()
-        };
+        let mut state = CaptureState::new(true);
         assert!(!state.wants_cancel());
         assert_eq!(state.press(true, false, 100), Some(HotkeyAction::Start));
         assert!(state.wants_cancel());
         state.release(true, 120);
-        assert!(state.locked && state.wants_cancel());
+        assert!(state.is_locked() && state.wants_cancel());
         assert_eq!(state.cancel(), Some(HotkeyAction::Cancel));
         assert!(!state.wants_cancel());
         // The next press starts a fresh recording.
@@ -1975,7 +2455,57 @@ mod tests {
         hold.release(true, 120);
         hold.press(true, false, 200);
         hold.release(true, 220);
-        assert!(hold.locked && !hold.wants_cancel());
+        assert!(hold.is_locked() && !hold.wants_cancel());
+    }
+
+    #[test]
+    fn a_second_dictation_shortcut_owns_the_capture_it_starts() {
+        let mut state = CaptureState::default();
+        state.claim(DictationFlavour::TerminalPaste);
+        assert_eq!(state.press(true, false, 100), Some(HotkeyAction::Start));
+        assert!(state.owned_by_other(DictationFlavour::Normal));
+        assert!(state.owned_by_other(DictationFlavour::Raw));
+        // The dictation shortcut can't claim or finish another's capture.
+        state.claim(DictationFlavour::Normal);
+        assert_eq!(state.flavour(), DictationFlavour::TerminalPaste);
+        assert_eq!(state.press(true, false, 150), None);
+        assert_eq!(state.release(true, 200), Some(HotkeyAction::Finish));
+        // A tap of another shortcut right after is not its second tap.
+        state.claim(DictationFlavour::Normal);
+        assert_eq!(state.flavour(), DictationFlavour::Normal);
+        assert_eq!(state.press(true, false, 250), Some(HotkeyAction::Start));
+        assert!(!state.is_locked());
+    }
+
+    /// Labs › Second dictation shortcut is its own owner too: the dictation,
+    /// raw, and terminal-paste shortcuts neither claim its capture nor count
+    /// a tap around it toward its double tap.
+    #[test]
+    fn the_second_dictation_flavour_owns_its_capture() {
+        let mut state = CaptureState::default();
+        state.claim(DictationFlavour::Second);
+        assert_eq!(state.press(true, false, 100), Some(HotkeyAction::Start));
+        assert!(state.owned_by_other(DictationFlavour::Normal));
+        assert!(state.owned_by_other(DictationFlavour::Raw));
+        assert!(state.owned_by_other(DictationFlavour::TerminalPaste));
+        for other in [
+            DictationFlavour::Normal,
+            DictationFlavour::Raw,
+            DictationFlavour::TerminalPaste,
+        ] {
+            state.claim(other);
+            assert_eq!(state.flavour(), DictationFlavour::Second);
+        }
+        assert_eq!(state.release(true, 150), Some(HotkeyAction::Finish));
+        // Another shortcut's tap right after is not Second's second tap.
+        state.claim(DictationFlavour::Normal);
+        assert_eq!(state.press(true, false, 200), Some(HotkeyAction::Start));
+        assert!(!state.is_locked());
+        assert_eq!(state.release(true, 250), Some(HotkeyAction::Finish));
+        // Second starts a fresh capture of its own.
+        state.claim(DictationFlavour::Second);
+        assert_eq!(state.press(true, false, 300), Some(HotkeyAction::Start));
+        assert!(!state.is_locked());
     }
 
     #[test]
@@ -1986,6 +2516,62 @@ mod tests {
         // Too late for the double-tap window: arms again instead of starting.
         assert_eq!(state.press(true, true, 1_000), None);
         assert_eq!(state.release(true, 1_040), None);
-        assert!(!state.locked);
+        assert!(!state.is_locked());
+    }
+    /// Labs › Model switch shortcut shares a modifier with a modifier-only
+    /// dictation (Right Alt holds the capture, Alt+M switches). Pressed while
+    /// that capture records, the switch key is Hex's own and must neither
+    /// reach the app nor end the capture; the modifier's release still
+    /// finishes it.
+    #[test]
+    fn the_model_switch_key_never_ends_a_modifier_only_capture() {
+        let _state = state_lock();
+        let right_alt = WindowsHotkey {
+            alt: Some(ModifierSide::Right),
+            ..WindowsHotkey::default()
+        };
+        let (mut state, events) = callback_state_value(right_alt, false);
+        let m = virtual_key("m").expect("m is a key");
+        state.model_switch = Some(WindowsHotkey {
+            alt: Some(ModifierSide::Either),
+            key: Some("m".into()),
+            ..WindowsHotkey::default()
+        });
+        state.model_switch_vk = Some(m);
+        // A modifier-only binding starts the capture on its modifier alone.
+        state.trigger_vk = None;
+        *CALLBACK_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(state);
+
+        let alt = u32::from(VK_RMENU);
+        let alt_held = |key: u16| key == VK_RMENU;
+
+        // Right Alt alone starts the modifier-only capture.
+        let _ = process_button(alt, LeftControl::Other, true, 1_000, alt_held);
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::Start)
+        );
+
+        // Alt+M while it records: swallowed, and nothing is sent.
+        let switch = process_button(m, LeftControl::Other, true, 1_100, alt_held);
+        assert_eq!(switch.disposition, Disposition::Suppress);
+        assert!(events.try_recv().is_err());
+        let release = process_button(m, LeftControl::Other, false, 1_150, alt_held);
+        assert_eq!(release.disposition, Disposition::Suppress);
+        assert!(events.try_recv().is_err());
+
+        // Its modifier still finishes the capture.
+        let _ = process_button(alt, LeftControl::Other, false, 1_200, |_| false);
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::Finish)
+        );
+
+        CALLBACK_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
     }
 }

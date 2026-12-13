@@ -165,12 +165,21 @@ impl Backend {
             options
                 .raw_dictation
                 .map(|key| (Shortcut::RawDictation, key)),
+            options.typed_text.map(|key| (Shortcut::TypedText, key)),
+            options
+                .terminal_paste
+                .map(|key| (Shortcut::TerminalPaste, key)),
+            options
+                .second_dictation
+                .map(|key| (Shortcut::SecondDictation, key)),
+            options.model_switch.map(|key| (Shortcut::ModelSwitch, key)),
+            options.meeting.map(|key| (Shortcut::Meeting, key)),
         ];
         for (shortcut, key) in requested.into_iter().flatten() {
             let mouse = mouse_button(&key.key);
             let code = match mouse {
                 Some(button) => button,
-                None => keymap.keycode(keysym(&key.key)?)?,
+                None => keymap.keycode(key.keysym()?.value)?,
             };
             let mask = key.modifier_mask(&connection, &keymap)?;
             grabs
@@ -185,7 +194,7 @@ impl Backend {
                 return Err(eyre!("a mouse button can't cancel on X11"));
             }
             Ok(X11CancelKey {
-                code: keymap.keycode(keysym(&key.key)?)?,
+                code: keymap.keycode(key.keysym()?.value)?,
                 mask: key.modifier_mask(&connection, &keymap)?,
             })
         }) {
@@ -199,7 +208,12 @@ impl Backend {
             }
             None => None,
         };
-        let cancel_on_escape = grabs.cancel.is_some_and(|key| key.code == grabs.escape);
+        // Only a bare Escape cancel takes Escape with every modifier; a
+        // chord such as Ctrl+Escape grabs just its own modifiers, so plain
+        // Escape keeps reaching applications while a recording runs.
+        let cancel_on_escape = grabs
+            .cancel
+            .is_some_and(|key| key.code == grabs.escape && u16::from(key.mask) == 0);
         connection.flush()?;
         self.mark_ready(DesktopShortcuts::Registered);
 
@@ -219,19 +233,22 @@ impl Backend {
             if let Some(event) = connection.poll_for_event()? {
                 match event {
                     Event::KeyPress(event) if event.detail == grabs.escape => {
-                        escape_down = true;
                         let mask = u16::from(event.state) & 0xff & !lock_bits;
                         // Drawing takes Escape first; it stops only that.
-                        inputs.push(
-                            if !annotate_drawing() && grabs.cancel_matches(event.detail, mask) {
-                                Input::Cancel
-                            } else {
-                                Input::Escape
-                            },
-                        );
+                        let cancel =
+                            !annotate_drawing() && grabs.cancel_matches(event.detail, mask);
+                        // A modified Escape cancel holds its own grab until
+                        // release; only other presses keep Escape's grab.
+                        if cancel && !cancel_on_escape {
+                            cancel_down = true;
+                        } else {
+                            escape_down = true;
+                        }
+                        inputs.push(if cancel { Input::Cancel } else { Input::Escape });
                     }
                     Event::KeyRelease(event) if event.detail == grabs.escape => {
                         escape_down = false;
+                        cancel_down = false;
                     }
                     Event::KeyPress(event)
                         if !grabs.cancel_grabbed.is_empty()
@@ -520,10 +537,22 @@ impl X11Grabs<'_> {
     }
 
     pub(super) fn release_escape(&mut self) -> Result<()> {
+        let any = self.escape_grabbed.contains(&ModMask::ANY);
         for modifiers in self.escape_grabbed.drain(..) {
             self.connection
                 .ungrab_key(self.escape, self.root, modifiers)?
                 .check()?;
+        }
+        // Ungrabbing Escape with any modifier also drops a held modified
+        // Escape cancel grab (Ctrl+Escape); take it back.
+        if any
+            && self.cancel.is_some_and(|key| key.code == self.escape)
+            && !self.cancel_grabbed.is_empty()
+        {
+            self.cancel_grabbed.clear();
+            if !self.grab_cancel()? {
+                tracing::warn!("another application holds the cancel shortcut");
+            }
         }
         self.connection.flush()?;
         Ok(())
@@ -620,32 +649,6 @@ pub(super) fn grab_escape(
             }
         }
         Err(error) => Err(error).wrap_err("could not grab the Escape key"),
-    }
-}
-
-pub(super) fn keysym(key: &str) -> Result<u32> {
-    let key = key.to_ascii_lowercase();
-    match key.as_str() {
-        "space" => Ok(XK_SPACE),
-        "escape" => Ok(XK_ESCAPE),
-        "enter" | "return" => Ok(0xff0d),
-        "tab" => Ok(0xff09),
-        "backspace" => Ok(0xff08),
-        "menu" => Ok(0xff67),
-        "pause" => Ok(0xff13),
-        "scroll lock" | "scrolllock" | "scroll_lock" => Ok(0xff14),
-        // XK_section, the ISO key left of 1.
-        "§" | "section" => Ok(0xa7),
-        key if key.len() == 1 && key.as_bytes()[0].is_ascii_graphic() => {
-            Ok(u32::from(key.as_bytes()[0]))
-        }
-        key if key.starts_with('f') => key[1..]
-            .parse::<u32>()
-            .ok()
-            .filter(|number| (1..=24).contains(number))
-            .map(|number| 0xffbd + number)
-            .ok_or_else(|| eyre!("unsupported X11 function key: {key}")),
-        _ => Err(eyre!("unsupported X11 hotkey key: {key}")),
     }
 }
 

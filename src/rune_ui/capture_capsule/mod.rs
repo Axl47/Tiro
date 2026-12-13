@@ -14,21 +14,25 @@
 //! Ported from Scrawl's Rune capsule (`scrawl-pill-lab`, `rune_pill`); its
 //! colours are the OpenCode theme's, so it follows the system appearance.
 
+mod always_view;
+mod badge;
+mod dock;
 pub(crate) mod feed;
 pub(crate) mod flow;
 pub(crate) mod ink;
 mod list_view;
-pub(crate) mod notch;
 pub(crate) mod picker;
 #[cfg(target_os = "macos")]
-pub(crate) mod playground;
+pub(crate) mod recording_dim;
 pub(crate) mod surface;
+#[cfg(target_os = "macos")]
+pub(crate) mod toolbar;
 pub(crate) mod tuning;
 mod undo_ring;
 mod view;
 
-// Its scenes and goldens are macOS's chips and labels.
-#[cfg(all(test, target_os = "macos"))]
+// The macOS fixture is also rendered on the Linux golden runner.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
 use std::cell::Cell;
@@ -40,19 +44,18 @@ use rune::{
     Color, Compositor, Cx, El, Frame, LineCap, Live, LiveText, OverlayHandle, Path, Runtime, Shape,
     SpringPair, Transition, Tx, canvas, col, el, row, text,
 };
-use rune_kit::TextInput;
 
 use self::flow::{Action, Cue, Done, Flow, Footer, Input, Lead, List, Mode, Pres};
 use self::list_view::*;
 use self::surface::{
-    CHIP_H, CHIP_PX, HEADER_H, HINT_GAP, Id, LEAD_TEXT_X, LIST_PAD, LIST_Y, PANEL_H, PANEL_W,
-    PROCESSING_TEXT_X, ROW_H, SEG_ICON, SEG_ICON_GAP, Shown, Surface, THUMB_H, THUMB_W, THUMB_X,
-    chord, clock_style, clock_width, corner, done_style, done_text_x, ellipsize, measure, medium,
-    processing, small,
+    CHIP_H, HEADER_H, HINT_GAP, Id, LEAD_TEXT_X, LEVEL_GAP, LEVEL_W, LIST_PAD, LIST_Y, PANEL_H,
+    PANEL_W, PROCESSING_TEXT_X, ROW_H, SEG_ICON, SEG_ICON_GAP, Shown, Surface, THUMB_H,
+    THUMB_RADIUS, THUMB_W, THUMB_X, chord, clock_width, corner, done_style, done_text_x, ellipsize,
+    measure, medium, processing, small,
 };
-use self::tuning::ListFooter;
 use self::view::*;
-use super::controls::Paint;
+use super::controls::{CAPSULE, Paint};
+use super::glass;
 use crate::desktop::i18n::{tr, tr_fill};
 
 /// Peak blur (pt) of the picker's badge and the list's rows softening in
@@ -63,17 +66,20 @@ const PRESENCE_BLUR: f32 = 1.5;
 const HIDE_AFTER_S: f64 = 0.5;
 /// The list's corners, and its rows'.
 const LIST_RADIUS: f32 = surface::SHELL_RADIUS;
-const ROW_RADIUS: f32 = 8.0;
-const ROW_PX: f32 = 10.0;
+const ROW_RADIUS: f32 = CAPSULE.inner(CAPSULE.row_inset);
+const ROW_PX: f32 = CAPSULE.row_px;
 /// Under the list header's words.
 const HEADER_PB: f32 = 4.0;
 /// Between one hint and the next.
 const HINTS_GAP: f32 = 16.0;
-/// The list footer's band (A) and well (B).
+/// The list footer's band.
 const BAND_H: f32 = 32.0;
-const WELL_H: f32 = 28.0;
 /// The list slides down this far as it fades in.
 const LIST_DROP: f32 = 6.0;
+/// Half-period of the search field's caret blink, and when an idle caret rests
+/// solid so an untouched search schedules no wakeups.
+const CARET_BLINK_S: f64 = 0.53;
+const CARET_REST_S: f64 = 60.0;
 
 // ─── Live values ─────────────────────────────────────────────────────────────
 
@@ -113,6 +119,13 @@ struct Meter {
     shimmer_at: [f32; GLYPHS],
     /// The glow inside the capsule's edge while it changes width.
     glow: Live<f32>,
+    /// The microphone's level after the timer: each bar's rect, and how
+    /// lit they are.
+    level_bars: [Live<[f32; 4]>; 3],
+    level_ink: Live<f32>,
+    /// The level the bars show and the animation second it was last
+    /// followed at.
+    heard: Arc<Mutex<(f32, f64)>>,
     /// A morph's settle time in seconds (`f32` bits) for the thread to
     /// start a glow; 0 when none.
     kick: Arc<AtomicU32>,
@@ -156,6 +169,9 @@ impl Meter {
                 std::array::from_fn(|k| (glyphs[k].1 + glyphs[k].2 * 0.5) / total)
             },
             glow: Live::new(0.0),
+            level_bars: std::array::from_fn(|k| Live::new(level_bar(k, 0.0))),
+            level_ink: Live::new(level_ink(0.0)),
+            heard: Arc::default(),
             kick: Arc::default(),
             activity: Arc::default(),
             reduced: Arc::default(),
@@ -202,9 +218,14 @@ impl Meter {
     /// Everything at animation second `t`: the loops while something runs,
     /// and the edge glow while a morph lights it. False when idle.
     fn advance(&self, t: f64) -> bool {
-        let active = self.activity.load(Ordering::Relaxed) != 0;
+        let activity = self.activity.load(Ordering::Relaxed);
+        let active = activity != 0;
         if active {
             self.publish(t);
+        }
+        if activity == 1 {
+            let peak = crate::capture_host::recording_level().unwrap_or(0.0);
+            self.hear(peak, t);
         }
         let kick = f32::from_bits(self.kick.swap(0, Ordering::AcqRel));
         let mut glow = self.glowing.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,11 +269,52 @@ impl Meter {
         }
     }
 
+    /// Follows the microphone's latest `peak` at animation second `t`:
+    /// the bars rise at once and fall over a third of a second.
+    fn hear(&self, peak: f32, t: f64) {
+        let mut heard = self.heard.lock().unwrap_or_else(|e| e.into_inner());
+        let (level, at) = *heard;
+        let dt = (t - at).clamp(0.0, 0.1) as f32;
+        let level = (peak * 3.0).clamp(0.0, 1.0).max(level - dt * 3.0);
+        *heard = (level, t);
+        self.show_level(level);
+    }
+
+    /// The bars at `level`, 0 to 1.
+    fn show_level(&self, level: f32) {
+        for (k, bar) in self.level_bars.iter().enumerate() {
+            bar.set(level_bar(k, level));
+        }
+        self.level_ink.set(level_ink(level));
+    }
+
     fn wake(&self) {
         if let Some(thread) = self.thread.get() {
             thread.unpark();
         }
     }
+}
+
+/// The level meter's bars: uneven at rest too, so they never read as an
+/// ellipsis.
+const LEVEL_WEIGHTS: [f32; 3] = [0.6, 1.0, 0.75];
+
+/// Bar `k`'s rect in the meter's box at `level`, in whole points so a
+/// level that rounds the same draws nothing new.
+fn level_bar(k: usize, level: f32) -> [f32; 4] {
+    let weight = LEVEL_WEIGHTS[k];
+    let height = (2.0 + weight * 3.0 + level * weight * 9.0).round();
+    [
+        k as f32 * 4.0,
+        ((CHIP_H - height) * 0.5).round(),
+        2.0,
+        height,
+    ]
+}
+
+/// How lit the bars are at `level`: dim while nothing is heard.
+fn level_ink(level: f32) -> f32 {
+    ((0.4 + 0.6 * (level * 3.0).min(1.0)) * 20.0).round() / 20.0
 }
 
 /// What the capsule draws beside its `Surface`: the live values and the
@@ -293,8 +355,10 @@ impl Animated {
     }
 
     /// Tells the meter what the surface shows: which loops run, at what
-    /// speed, and when a morph lights the edge.
-    fn sync(&mut self, surface: &Surface) {
+    /// speed, and when a morph lights the edge, and keeps the Undo ring on
+    /// the window it counts. True when the ring changed: the view must
+    /// re-run to bind its new tweens, or it keeps drawing the old ones.
+    fn sync(&mut self, surface: &Surface, now: f64) -> bool {
         let activity = match surface.pres {
             Pres::Recording { .. } => 1,
             Pres::Processing => 2,
@@ -313,6 +377,7 @@ impl Animated {
         if wake {
             self.meter.wake();
         }
+        undo_ring::sync(&mut self.ring, &surface.pres, now, surface.reduced)
     }
 }
 
@@ -324,6 +389,53 @@ impl Animated {
 enum Part {
     Pill,
     List,
+}
+
+/// The overlay's visibility and pointer-follow lifecycle on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Presence {
+    /// Hidden: no overlay on screen.
+    Down,
+    /// Shown and active (`pres != Pres::Hidden`).
+    Up { follow: bool },
+    /// `pres == Pres::Hidden`, staying up for [`HIDE_AFTER_S`] while the exit
+    /// animation plays before hiding.
+    Leaving { since: f64, follow: bool },
+}
+
+impl Presence {
+    fn is_shown(self) -> bool {
+        !matches!(self, Self::Down)
+    }
+
+    fn follow(self) -> bool {
+        match self {
+            Self::Up { follow, .. } | Self::Leaving { follow, .. } => follow,
+            Self::Down => false,
+        }
+    }
+}
+
+/// The on-screen picker paired with the mode it was last told to pick.
+struct AttachedPicker {
+    overlay: picker::PickerOverlay,
+    mode: Option<Mode>,
+}
+
+impl AttachedPicker {
+    fn new(overlay: picker::PickerOverlay) -> Self {
+        Self {
+            overlay,
+            mode: None,
+        }
+    }
+
+    fn sync(&mut self, mode: Option<Mode>) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.overlay.set(mode);
+        }
+    }
 }
 
 /// The host's side of a press or key: what to do with the capture.
@@ -338,21 +450,16 @@ pub(crate) struct CapsuleState {
     inbox: Vec<Input>,
     /// Clock seconds the recording started at, for the timer.
     recording_since: Option<f64>,
-    /// Animation seconds the capsule went to `Hidden` at.
-    hidden_since: Option<f64>,
     /// The latest poll's clock.
     now: f64,
     /// Reduce Motion, as the view last saw it.
     reduced: Cell<bool>,
     act: Option<Act>,
     overlay: Option<OverlayHandle<CapsuleState>>,
-    shown: bool,
-    follow: bool,
-    /// A capture started: the capsule moves to the display under the
-    /// pointer, even while still up on another one.
-    replace: bool,
-    /// Where the overlay was last placed for ([`Surface::anchor`]).
-    placed: surface::Anchor,
+    /// Overlay visibility and pointer-follow state.
+    presence: Presence,
+    /// Its place beside the meeting capsules (`desktop::overlay_dock`).
+    dock: dock::Docked,
     /// The keys Hex's tap hands the capsule ([`Flow::keys`]): the overlay
     /// never takes focus.
     keys: Option<(
@@ -361,9 +468,17 @@ pub(crate) struct CapsuleState {
     )>,
     /// Whether the pointer is on each [`Part`].
     hovering: [bool; 2],
-    /// The on-screen picker, and the mode it was last told to pick.
-    picker: Option<picker::PickerOverlay>,
-    picker_mode: Option<Mode>,
+    /// Clock second the open search caret's current blink run started at.
+    caret_since: Option<f64>,
+    /// Last seen `(len, anchor, focus)` of the open search field, so typing or
+    /// moving the caret resets its blink phase to solid.
+    caret_last: Option<(usize, usize, usize)>,
+    /// Whether the search caret is in the lit half of its blink cycle.
+    caret_on: bool,
+    /// Fallback editor while an exiting list unmounts.
+    scratch_edit: rune::TextEdit,
+    /// The attached on-screen picker, if any.
+    picker: Option<AttachedPicker>,
     /// A still for goldens: it rests, nothing plays.
     still: bool,
     /// Draws a plain backdrop behind the capsule (stills and clips), so its
@@ -371,9 +486,6 @@ pub(crate) struct CapsuleState {
     backdrop: bool,
     /// Plays the flow's cues; none in stills and tests, which stay silent.
     sound: Option<Arc<dyn Fn(Cue) + Send + Sync>>,
-    /// The playground's controls and fake host (`hex capsule-playground`).
-    #[cfg(target_os = "macos")]
-    playground: Option<Box<playground::Playground>>,
 }
 
 impl CapsuleState {
@@ -386,25 +498,33 @@ impl CapsuleState {
             live,
             inbox: Vec::new(),
             recording_since: None,
-            hidden_since: Some(f64::NEG_INFINITY),
             now: 0.0,
             reduced: Cell::new(false),
             act: None,
             overlay: None,
-            shown: false,
-            follow: false,
-            replace: false,
-            placed: surface::Anchor::Top,
+            presence: Presence::Down,
+            dock: dock::Docked::default(),
             keys: None,
             hovering: [false; 2],
+            caret_since: None,
+            caret_last: None,
+            caret_on: true,
+            scratch_edit: rune::TextEdit::default(),
             picker: None,
-            picker_mode: None,
             still: false,
             backdrop: false,
             sound: None,
-            #[cfg(target_os = "macos")]
-            playground: None,
         }
+    }
+
+    /// A recording still that shows its microphone at `level`, 0 to 1.
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn hearing(mut self, level: f32) -> Self {
+        let pres = self.surface.pres.clone();
+        self.surface.metered = true;
+        self.surface = std::mem::take(&mut self.surface).settled(pres);
+        self.live.meter.show_level(level);
+        self
     }
 
     /// `pres` at rest with the timer at `clock`, as a still.
@@ -422,10 +542,11 @@ impl CapsuleState {
         // An Undo ring two seconds in, so a still shows it draining.
         if let Pres::Done(Done {
             countdown: Some(end),
+            window,
             ..
         }) = &state.surface.pres
         {
-            let now = end - flow::undo_s() + 2.0;
+            let now = end - window + 2.0;
             undo_ring::sync(&mut state.live.ring, &state.surface.pres, now, false);
         }
         state.live.meter.publish(0.4);
@@ -462,12 +583,7 @@ impl CapsuleState {
             Input::Stage(scrawl_capture::capture::Stage::Recording)
         ) {
             self.recording_since = Some(now);
-            self.replace = true;
             self.live.thumb = None;
-        }
-        // Send to… bringing a closed capsule back: under the pointer.
-        if input == Input::OpenList && !self.shown {
-            self.replace = true;
         }
         let actions = self.flow.input(input, now);
         self.dispatch(actions);
@@ -479,13 +595,16 @@ impl CapsuleState {
         let actions = self.flow.click(id, now);
         self.dispatch(actions);
         self.present(now);
-        self.live.sync(&self.surface);
+        self.live.sync(&self.surface, now);
         tx.wake_after(Duration::ZERO);
     }
 
     /// The pointer came onto `part` of the capsule or left it: chips never
     /// fold under it, and a press there is never a click away.
     fn hover(&mut self, part: Part, on: bool, tx: &mut Tx) {
+        if self.still {
+            return;
+        }
         let was = self.hovering != [false; 2];
         self.hovering[part as usize] = on;
         let on = self.hovering != [false; 2];
@@ -493,22 +612,55 @@ impl CapsuleState {
             return;
         }
         let now = self.now;
+        let keys = self.flow.keys();
         let actions = self.flow.hover(on, now);
         self.dispatch(actions);
+        // The pointer on the suggestions lets a key that types search with
+        // it: the tap's keys change before the next frame's sync.
+        if self.flow.keys() != keys {
+            take_keys(self);
+        }
         self.present(now);
-        self.live.sync(&self.surface);
+        self.live.sync(&self.surface, now);
         tx.wake_after(Duration::ZERO);
     }
 
     /// The pointer moved on the capsule: typing over its suggestions may
-    /// search now, so the tap's keys change at once.
+    /// search now, so the tap's keys change at once, and a countdown under
+    /// it holds.
     fn pointer_moved(&mut self, tx: &mut Tx) {
-        if self.flow.pointer_moved() {
+        if self.still {
+            tx.live_only();
+            return;
+        }
+        let now = self.now;
+        let moved = self.flow.pointer_moved(now);
+        if moved.keys {
             take_keys(self);
+        }
+        if moved.held {
+            self.dispatch(moved.actions);
+            self.present(now);
+            self.live.sync(&self.surface, now);
+        }
+        if moved.keys || moved.held {
             tx.wake_after(Duration::ZERO);
         } else {
             tx.live_only();
         }
+    }
+
+    /// The pointer moved on the list's `row` (`on`) or left it: a Shift
+    /// pick goes there.
+    fn point(&mut self, row: usize, on: bool, tx: &mut Tx) {
+        if !self.flow.point(row, on) {
+            tx.live_only();
+            return;
+        }
+        let now = self.now;
+        self.present(now);
+        self.live.sync(&self.surface, now);
+        tx.wake_after(Duration::ZERO);
     }
 
     /// Moves the surface to what the flow shows. True when it changed.
@@ -522,6 +674,40 @@ impl CapsuleState {
         }
         self.surface.set(pres, now);
         true
+    }
+
+    pub(super) fn caret_visible(&self) -> bool {
+        self.still || self.surface.reduced || self.reduced.get() || self.caret_on
+    }
+
+    pub(super) fn search_edit<'a>(&'a self, fallback: &'a rune::TextEdit) -> &'a rune::TextEdit {
+        if !self.still
+            && let Some(edit) = self.flow.search_edit()
+        {
+            return edit;
+        }
+        fallback
+    }
+
+    pub(super) fn search_edit_mut(&mut self) -> &mut rune::TextEdit {
+        if !self.still
+            && let Some(edit) = self.flow.search_edit_mut()
+        {
+            return edit;
+        }
+        if let Pres::Done(Done {
+            open: Some((typed, list)),
+            ..
+        }) = &mut self.surface.pres
+            && !list.suggesting()
+        {
+            typed.set_single_line(true);
+            typed.focused = true;
+            return typed;
+        }
+        self.scratch_edit.set_single_line(true);
+        self.scratch_edit.focused = true;
+        &mut self.scratch_edit
     }
 
     /// The capture's first frame takes the check's place once decoded; a
@@ -550,25 +736,120 @@ fn poll(s: &mut CapsuleState, now: f64, tx: &mut Tx) -> bool {
     }
     s.now = now;
     s.surface.reduced = s.reduced.get();
-    // The app follows `capture.capsule_flow`; the playground and tests set
-    // the tuning themselves.
-    if s.overlay.is_some() {
-        let flow = crate::app_settings::capsule_flow();
-        let mut t = tuning::get();
-        if t.flow != flow {
-            t.flow = flow;
-            tuning::set(t);
-        }
-    }
+    s.flow
+        .set_shortcut_pastes(crate::labs::annotate_shortcut_pastes());
+    s.flow
+        .set_arrow_suggestions(crate::labs::annotate_arrow_suggestions());
     let mut changed = false;
+    let mut replaced = false;
+    let mut caret_activity = false;
     for input in std::mem::take(&mut s.inbox) {
+        if matches!(
+            input,
+            Input::Stage(scrawl_capture::capture::Stage::Recording)
+        ) {
+            replaced = true;
+        }
+        if matches!(
+            input,
+            Input::OpenList | Input::Record | Input::Type(_) | Input::Edit(_) | Input::Move(_)
+        ) {
+            caret_activity = true;
+        }
         s.apply(input, now);
         changed = true;
     }
+    // Set before the recording shows, so it comes in with its level, and
+    // kept while it stops, so its width changes once.
+    if s.overlay.is_some() {
+        let metered = crate::capture_host::recording_level().is_some();
+        if metered || !matches!(s.surface.pres, Pres::Recording { .. }) {
+            changed |= s.surface.set_metered(metered, now);
+        }
+        changed |= s.surface.set_badge(crate::labs::unified_capture(), now);
+    }
     changed |= s.flow.tick(now);
     s.sound();
+    let caret_state = s
+        .flow
+        .search_edit()
+        .map(|edit| (edit.text.len(), edit.anchor, edit.focus));
+    if caret_state != s.caret_last {
+        s.caret_last = caret_state;
+        caret_activity = true;
+    }
     changed |= s.present(now);
     changed |= s.surface.tick(now);
+    let search_open = matches!(
+        &s.surface.pres,
+        Pres::Done(Done {
+            open: Some((_, list)),
+            ..
+        }) if !list.suggesting()
+    );
+    let caret_wake = if search_open {
+        let since = match s.caret_since {
+            Some(since) if !caret_activity => since,
+            _ => {
+                s.caret_since = Some(now);
+                now
+            }
+        };
+        let (on, next_wake) = caret_blink_at(now, since, s.surface.reduced);
+        if s.caret_on != on {
+            s.caret_on = on;
+            changed = true;
+        }
+        next_wake
+    } else {
+        if s.caret_since.take().is_some() || !s.caret_on {
+            s.caret_on = true;
+            changed = true;
+        }
+        None
+    };
+    // Whether the overlay is up this poll: the capsule stays up while it
+    // leaves, then hides. Worked out before the place block so a capsule
+    // coming back from hidden is placed on the pointer's display before
+    // Rune shows it.
+    let hidden = matches!(s.surface.pres, Pres::Hidden);
+    let following = matches!(s.surface.pres, Pres::Selecting { .. });
+    let prev = s.presence;
+    let (next, leaving_wake) = match (hidden, prev) {
+        (false, _) => (Presence::Up { follow: following }, None),
+        (true, Presence::Down) => (Presence::Down, None),
+        (true, Presence::Up { .. }) => (
+            Presence::Leaving {
+                since: now,
+                follow: false,
+            },
+            Some(HIDE_AFTER_S),
+        ),
+        (true, Presence::Leaving { since, .. }) => {
+            let remaining = since + HIDE_AFTER_S - now;
+            if remaining > 0.0 {
+                (
+                    Presence::Leaving {
+                        since,
+                        follow: false,
+                    },
+                    Some(remaining),
+                )
+            } else {
+                (Presence::Down, None)
+            }
+        }
+    };
+    let shown = next.is_shown();
+    // Shown, the capsule stays put. It moves to the pointer's display when a
+    // new capture brings it or when it comes back from hidden.
+    if shown
+        && (replaced && !hidden || !prev.is_shown())
+        && let Some(overlay) = &s.overlay
+    {
+        s.dock.measure();
+        place(overlay, s.dock.margin());
+    }
 
     let earliest = |wake: Option<f64>, at: Option<f64>| match (wake, at) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -576,6 +857,7 @@ fn poll(s: &mut CapsuleState, now: f64, tx: &mut Tx) -> bool {
     };
     let mut wake = s.surface.next_due().map(|due| due - now);
     wake = earliest(wake, s.flow.next_due(now).map(|due| due - now));
+    wake = earliest(wake, caret_wake);
     if let Some(since) = s.recording_since {
         let secs = (now - since).max(0.0);
         let whole = secs as u64;
@@ -583,68 +865,61 @@ fn poll(s: &mut CapsuleState, now: f64, tx: &mut Tx) -> bool {
         changed |= s.live.set_clock(&mut s.surface, &clock, now);
         wake = earliest(wake, Some(whole as f64 + 1.0 - secs));
     }
-    s.live.sync(&s.surface);
-    undo_ring::sync(&mut s.live.ring, &s.surface.pres, now, s.surface.reduced);
+    changed |= s.live.sync(&s.surface, now);
 
-    // The overlay stays up while the capsule leaves, then hides.
-    let hidden = matches!(s.surface.pres, Pres::Hidden);
-    let since = match (hidden, s.hidden_since) {
-        (true, None) => *s.hidden_since.insert(now),
-        (true, Some(since)) => since,
-        (false, _) => {
-            s.hidden_since = None;
-            now
-        }
-    };
-    let leaving = since + HIDE_AFTER_S - now;
-    if hidden && leaving > 0.0 {
-        wake = earliest(wake, Some(leaving));
+    // The overlay stays up while the capsule leaves, then hides; placed
+    // above, before Rune is asked to show it.
+    if let Some(remaining) = leaving_wake {
+        wake = earliest(wake, Some(remaining));
     }
     // Shown in the same poll as the step that brings the capsule in, so
     // Rune reveals the hidden pose and animates the entry from it.
-    let shown = !hidden || leaving > 0.0;
-    if s.shown != shown {
-        s.shown = shown;
-        if let Some(overlay) = &s.overlay {
-            if shown {
-                overlay.show();
-            } else {
-                overlay.hide();
-            }
+    if prev.is_shown() != shown
+        && let Some(overlay) = &s.overlay
+    {
+        if shown {
+            float_on_xwayland(overlay);
+            overlay.show();
+        } else {
+            overlay.hide();
+            s.live.thumb = None;
         }
     }
     crate::capture_host::set_capsule_pill(shown.then_some(s.surface.shell));
-    // Shown, it stays put; a new capture brings it to the pointer.
-    if std::mem::take(&mut s.replace)
+    // Under the menu bar it clears the meeting capsules, and moves again as
+    // they move, show, or go; an open routing list or Always… popover extends
+    // the claimed height so the capture bar and HUD step below it.
+    let drop_bottom = match &s.surface.pres {
+        Pres::Done(Done {
+            open: Some((_, list)),
+            ..
+        }) => Some(LIST_Y + list_height(list)),
+        Pres::Done(Done {
+            always_popover: Some(config),
+            ..
+        }) => Some(LIST_Y + always_view::always_height(config)),
+        _ => None,
+    };
+    if s.dock.sync(shown, s.surface.shell, drop_bottom)
         && let Some(overlay) = &s.overlay
     {
-        overlay.set_display(rune::DisplayTarget::UnderPointer);
-    }
-    if s.placed != s.surface.anchor {
-        s.placed = s.surface.anchor;
-        if let Some(overlay) = &s.overlay {
-            place(overlay, s.placed);
-        }
+        place(overlay, s.dock.margin());
     }
     // The picker follows the pointer between displays.
-    let follow = matches!(s.surface.pres, Pres::Selecting { .. });
-    if s.follow != follow {
-        s.follow = follow;
-        if let Some(overlay) = &s.overlay {
-            overlay.set_follow_pointer(follow);
-        }
+    if prev.follow() != next.follow()
+        && let Some(overlay) = &s.overlay
+    {
+        overlay.set_follow_pointer(next.follow());
     }
+    s.presence = next;
     take_keys(s);
     // The on-screen picker shows what the capsule picks.
     let picking = match s.surface.pres {
         Pres::Selecting { mode, .. } => Some(mode),
         _ => None,
     };
-    if s.picker_mode != picking {
-        s.picker_mode = picking;
-        if let Some(picker) = &s.picker {
-            picker.set(picking);
-        }
+    if let Some(picker) = &mut s.picker {
+        picker.sync(picking);
     }
     if let Some(wake) = wake {
         tx.wake_after(Duration::from_secs_f64(wake.max(0.0)));
@@ -658,39 +933,17 @@ fn poll(s: &mut CapsuleState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Moves the overlay to where the capsule rests: under the menu bar, at
-/// the screen's top edge (the notch), or at the pointer (the cursor's
-/// card, whose rect is global, so on the primary display's origin).
-fn place(overlay: &OverlayHandle<CapsuleState>, anchor: surface::Anchor) {
+/// Moves the overlay to where the capsule rests: under the menu bar,
+/// `margin` points from the top.
+fn place(overlay: &OverlayHandle<CapsuleState>, margin: f32) {
     use rune::{Align, DisplayTarget, OverlayPlacement, ScreenEdge};
-    let edge = |margin| OverlayPlacement::Edge {
+    overlay.set_display(DisplayTarget::UnderPointer);
+    overlay.set_placement(Some(OverlayPlacement::Edge {
         edge: ScreenEdge::Top,
         margin,
         align: Align::Center,
         inset: 0.0,
-    };
-    match anchor {
-        surface::Anchor::Top => {
-            overlay.set_display(DisplayTarget::UnderPointer);
-            overlay.set_placement(Some(edge(PANEL_MARGIN)));
-        }
-        surface::Anchor::Notch => {
-            overlay.set_display(DisplayTarget::UnderPointer);
-            overlay.set_placement(Some(edge(0.0)));
-        }
-        surface::Anchor::Cursor => {
-            let Some([x, y]) = scrawl_capture::screens::pointer() else {
-                return;
-            };
-            overlay.set_display(DisplayTarget::Primary);
-            overlay.set_placement(Some(OverlayPlacement::Rect {
-                x: x as f32 + surface::POINTER_OFFSET[0] - surface::CURSOR_X,
-                y: y as f32 + surface::POINTER_OFFSET[1] - surface::CURSOR_Y,
-                width: PANEL_W,
-                height: PANEL_H,
-            }));
-        }
-    }
+    }));
 }
 
 /// Takes, changes, or lets go of the keys the capsule wants from Hex's tap.
@@ -718,13 +971,37 @@ fn take_keys(s: &mut CapsuleState) {
     }
 }
 
+/// Linux: lets the capsule's next show float on XWayland where Wayland has
+/// no layer-shell, only by Labs › Annotate on GNOME. Off, Rune can't open it
+/// there and a capture records with no capsule.
+fn float_on_xwayland(overlay: &OverlayHandle<CapsuleState>) {
+    #[cfg(target_os = "linux")]
+    overlay.set_xwayland_input(crate::linux::annotate_overlays::on_xwayland());
+    #[cfg(not(target_os = "linux"))]
+    let _ = overlay;
+}
+
+fn caret_blink_at(now: f64, since: f64, reduced: bool) -> (bool, Option<f64>) {
+    if reduced {
+        return (true, None);
+    }
+    let elapsed = (now - since).max(0.0);
+    if elapsed >= CARET_REST_S {
+        return (true, None);
+    }
+    let phase = (elapsed / CARET_BLINK_S).floor() as u64;
+    let on = phase.is_multiple_of(2);
+    let next = ((phase + 1) as f64 * CARET_BLINK_S - elapsed).max(0.001);
+    (on, Some(next))
+}
+
 fn key_input(key: crate::capture_host::CapsuleKey) -> Input {
     use crate::capture_host::CapsuleKey;
     match key {
         CapsuleKey::Shortcut => Input::Record,
         CapsuleKey::Escape => Input::Escape,
         CapsuleKey::Text(typed) => Input::Type(typed),
-        CapsuleKey::Backspace => Input::Backspace,
+        CapsuleKey::Edit(edit) => Input::Edit(edit),
         CapsuleKey::Up => Input::Move(-1),
         CapsuleKey::Down => Input::Move(1),
         CapsuleKey::Return { shift } => Input::Send { always: shift },
@@ -801,13 +1078,12 @@ impl CaptureCapsule {
     /// screen.
     pub(crate) fn attach(&self, picker: picker::PickerOverlay) {
         self.overlay.update(move |s, tx| {
-            s.picker_mode = None;
-            s.picker = Some(picker);
+            s.picker = Some(AttachedPicker::new(picker));
             tx.wake_after(Duration::ZERO);
         });
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     /// Lets screen recordings see the capsule, or keeps it out.
     pub(crate) fn show_in_recordings(&self, shown: bool) {
         self.overlay.set_exclude_from_capture(!shown);
@@ -848,15 +1124,10 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
         .close()
 }
 
-/// A square icon button as tall as the capsule's chips, the icon centred.
+/// A square icon button, the icon centred: the line's 28 pt button box,
+/// 6 pt in from the walls, as ✕ is on the finished line.
 fn icon_button(p: Paint, icon: El) -> El {
-    row()
-        .center()
-        .size(CHIP_H, CHIP_H)
-        .radius(surface::CHIP_RADIUS)
-        .hover(p.k.c.hover)
-        .press(p.k.c.pressed)
-        .child(icon)
+    button_box(p, BUTTON_H).child(icon)
 }
 
 /// Scrawl's line icons on their 24 × 24 grid; `Id::Why` is the warning.
@@ -907,6 +1178,19 @@ fn icon(id: Id, width: f32, color: Color) -> Shape {
                     .line_to([8.0, 4.0]),
             );
             paths.push(rounded(8.0, 2.0, 8.0, 4.0, 1.0));
+        }
+        // A viewfinder: the area's four corners round a small target, the
+        // recording's source (Area, Window, Screen, iPhone).
+        Id::Source => {
+            for (a, c, b) in [
+                ([4.0, 8.5], [4.0, 4.0], [8.5, 4.0]),
+                ([15.5, 4.0], [20.0, 4.0], [20.0, 8.5]),
+                ([20.0, 15.5], [20.0, 20.0], [15.5, 20.0]),
+                ([8.5, 20.0], [4.0, 20.0], [4.0, 15.5]),
+            ] {
+                paths.push(Path::new().move_to(a).line_to(c).line_to(b));
+            }
+            paths.push(rounded(9.5, 9.5, 5.0, 5.0, 2.5));
         }
         // An eye, two circular arcs meeting at its corners, and its pupil:
         // look at the capture.
@@ -990,13 +1274,13 @@ impl Compositor<CapsuleState> for TraceFrames {
                 width: PANEL_W,
                 height: PANEL_H,
                 hz: 120.0,
-                scale: f.rt.env.scale,
+                scale: f.rt.env().scale,
             };
             if let Ok(trace) = rune_motion::MotionTrace::new(file, &header) {
-                f.rt.scene.set_trace(Some(trace.host("capsule")));
+                f.rt.set_trace(Some(trace.host("capsule")));
             }
         }
-        if f.rt.scene.trace_mut().is_some() {
+        if f.rt.tracing() {
             trace_channels(f.rt);
         }
     }

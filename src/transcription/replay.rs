@@ -46,10 +46,7 @@ pub fn run(manifest: &Path, options: Options) -> Result<()> {
         None => Vec::new(),
     };
     vocabulary::apply(&entries, options.boost);
-    crate::labs::apply(&LabsSettings {
-        vocabulary_biasing: true,
-        ..Default::default()
-    });
+    crate::labs::apply(&LabsSettings::default());
 
     let selection = TranscriptionSelection::default();
     let engine = TranscriptionEngine::start(WarmTranscriber::serving(Transcriber::Gguf(
@@ -61,13 +58,14 @@ pub fn run(manifest: &Path, options: Options) -> Result<()> {
             model
                 .activate(&selection)
                 .and_then(|model| model.transcribe(samples))
+                .map(|text| crate::transcription::Heard::new(text, None))
                 .map_err(|error| error.to_string())
         })
     };
     for clip in clips {
         let samples = read_wav(&clip.audio)?;
         let mut stream = engine
-            .begin()
+            .begin_ignoring_head(0)
             .ok_or_else(|| eyre!("the model can't stream"))?;
         let started = Instant::now();
         let held = samples.len().saturating_sub(HELD_SAMPLES);
@@ -78,7 +76,7 @@ pub fn run(manifest: &Path, options: Options) -> Result<()> {
         }
         thread::sleep(Duration::from_secs_f64(0.2 / options.speed));
         let result = engine
-            .finish_with(Some(stream), samples, offline())?
+            .finish_with_chunks(Some(stream), None, samples, offline())?
             .wait()
             .map_err(|reason| eyre!(reason))?;
         println!(

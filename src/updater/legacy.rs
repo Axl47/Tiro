@@ -37,6 +37,15 @@ pub fn take_over() -> bool {
     }
 }
 
+/// Whether this executable runs from a 2.3.1 install's layout, where a
+/// Windows launch moves itself into the managed one, starts that copy and
+/// exits instead of becoming Hex ([`take_over`]). A move that fails runs in
+/// place.
+#[cfg(target_os = "windows")]
+pub fn will_take_over() -> bool {
+    legacy_install().is_some()
+}
+
 /// The legacy data folder and the managed one, when this executable runs
 /// from the legacy version layout.
 fn legacy_install() -> Option<(PathBuf, PathBuf)> {
@@ -266,7 +275,7 @@ mod windows {
         let staging = updates.join("hex.exe.staging");
         let _ = fs::remove_file(&staging);
         fs::copy(std::env::current_exe()?, &staging).wrap_err("could not copy Hex")?;
-        let executable = super::super::platform::activate(root, crate::VERSION, &staging)?;
+        let executable = super::super::platform::activate(root, crate::VERSION, &staging, None)?;
         write_receipt(root)?;
         if super::super::receipt_channel(root).is_none() {
             bail!("the managed install's receipt does not verify");

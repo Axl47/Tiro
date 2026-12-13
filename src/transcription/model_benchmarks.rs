@@ -21,7 +21,7 @@ impl ErrorMetric {
     }
 }
 
-/// Where one model's error rate comes from, as Labs › Benchmark details
+/// Where one model's error rate comes from, as Labs › Model test details
 /// shows it. Every `None` is something the source did not record and the
 /// picker says is unknown; nothing is guessed. Speed figures (`realtime`)
 /// have no record: they are upstream figures whose hardware and method are
@@ -99,8 +99,8 @@ const QWEN3_ASR_RECORD: BenchmarkRecord = BenchmarkRecord {
     timestamps: Some(false),
     hardware: None,
 };
-const SENSEVOICE_RECORD: BenchmarkRecord = BenchmarkRecord {
-    value: 10.12,
+const QWEN3_ASR_1_7B_RECORD: BenchmarkRecord = BenchmarkRecord {
+    value: 7.14,
     ..QWEN3_ASR_RECORD
 };
 const QWENCLEO_RECORD: BenchmarkRecord = BenchmarkRecord {
@@ -140,6 +140,24 @@ const PARAKEET_ULTRA_RECORD: BenchmarkRecord = BenchmarkRecord {
     dataset: Some("LibriSpeech test-clean"),
     source: Some("transcribe.cpp's published conversion benchmark"),
     source_revision: Some("021aa17d"),
+    utterances: Some(2_620),
+    batch_size: Some(8),
+    timestamps: Some(false),
+    hardware: Some("CUDA"),
+};
+
+/// transcribe.cpp's published conversion benchmark for the Q8_0 file
+/// (`catalog/orukeet.json`, handy-computer/orukeet-gguf's card): LibriSpeech
+/// test-clean in full, batch 8, no timestamps, the `en` hint, decoded on CUDA
+/// at transcribe.cpp 37273409. The benchmark file's digest and the scorer
+/// versions are unrecorded; not measured in Hex.
+const ORUKEET_RECORD: BenchmarkRecord = BenchmarkRecord {
+    metric: ErrorMetric::Wer,
+    value: 1.86,
+    language: "en",
+    dataset: Some("LibriSpeech test-clean"),
+    source: Some("transcribe.cpp's published conversion benchmark"),
+    source_revision: Some("37273409"),
     utterances: Some(2_620),
     batch_size: Some(8),
     timestamps: Some(false),
@@ -190,12 +208,54 @@ const NB_WHISPER_MEDIUM_RECORD: BenchmarkRecord = BenchmarkRecord {
     ..GIGAAM_V3_RECORD
 };
 
+/// KBLab's model card figure for KB-Whisper Medium on the FLEURS Swedish
+/// test, for the default (`standard`) stage-2 checkpoint. The pinned GGML
+/// files date from the repository's 2025-02 weights and were carried
+/// unchanged into its later `strict` branch, so they are these weights; the
+/// card records no utterance count, dataset revision, batch, hardware, or
+/// scorer, and Hex has not run it. The card's CommonVoice (5.4%) and NST
+/// (5.8%) figures are other Swedish datasets, not another language set.
+const KB_WHISPER_MEDIUM_RECORD: BenchmarkRecord = BenchmarkRecord {
+    dataset: Some("FLEURS test"),
+    source: Some("The model card's own figure for its default checkpoint"),
+    ..BenchmarkRecord::unrecorded(ErrorMetric::Wer, 6.6, "sv")
+};
+
 /// Hex's run of the same harness over the full FLEURS English test split on
 /// apollo (#1252). On the same run Parakeet Unified English scored 4.01%,
 /// Whisper large-v3-turbo 4.38%, Parakeet v3 4.88%, and Cohere 5.08%; in
 /// French, German, Spanish, Portuguese, and Italian Granite trailed Parakeet
 /// v3 (7.08, 5.51, 4.69, 8.21, and 4.24% against 5.35, 5.17, 3.78, 4.91, and
 /// 3.06%), and in Japanese it tied Whisper turbo (5.04% CER against 5.02%).
+/// transcribe.cpp's published conversion benchmark for the Q8_0 file
+/// (`catalog/cohere-transcribe-2.0.json`, handy-computer/cohere-transcribe-2.0-gguf):
+/// LibriSpeech test-clean in full, batch 8, no timestamps, the `en` hint,
+/// decoded on CUDA at transcribe.cpp 4a4e08f9 (FLEURS Q8_0 14-language mean
+/// 4.31%, English 3.27%). Not measured in Hex.
+const COHERE_TRANSCRIBE_2_RECORD: BenchmarkRecord = BenchmarkRecord {
+    metric: ErrorMetric::Wer,
+    value: 1.37,
+    language: "en",
+    dataset: Some("LibriSpeech test-clean"),
+    source: Some("transcribe.cpp's published conversion benchmark"),
+    source_revision: Some("4a4e08f9"),
+    utterances: Some(2_620),
+    batch_size: Some(8),
+    timestamps: Some(false),
+    hardware: Some("CUDA"),
+};
+
+/// transcribe.cpp's published conversion benchmark for the Q8_0 file
+/// (`catalog/cohere-transcribe-2.0-nano.json`,
+/// handy-computer/cohere-transcribe-2.0-nano-gguf): LibriSpeech test-clean in
+/// full, batch 8, no timestamps, the `en` hint, decoded on CUDA at
+/// transcribe.cpp 4a4e08f9 (FLEURS Q8_0 14-language mean 5.67%, English 4.05%).
+/// Not measured in Hex.
+const COHERE_TRANSCRIBE_2_NANO_RECORD: BenchmarkRecord = BenchmarkRecord {
+    value: 1.59,
+    ..COHERE_TRANSCRIBE_2_RECORD
+};
+
 const GRANITE_SPEECH_5_RECORD: BenchmarkRecord = BenchmarkRecord {
     value: 4.77,
     language: "en",
@@ -204,17 +264,22 @@ const GRANITE_SPEECH_5_RECORD: BenchmarkRecord = BenchmarkRecord {
 };
 
 /// `model`'s benchmark record, or `None` when the system manages the model
-/// and publishes no figure (Apple Speech).
+/// and publishes no figure (Apple Speech) or its card publishes no single
+/// comparable figure (Fluid Speech Pro).
 pub fn benchmark(model: &ModelDefinition) -> Option<BenchmarkRecord> {
     match model.id {
         TranscriptionModelId::Qwen3Asr06B => Some(QWEN3_ASR_RECORD),
-        TranscriptionModelId::SenseVoiceSmall => Some(SENSEVOICE_RECORD),
+        TranscriptionModelId::Qwen3Asr17B => Some(QWEN3_ASR_1_7B_RECORD),
         TranscriptionModelId::QwenCleoAsr17B => Some(QWENCLEO_RECORD),
         TranscriptionModelId::IvritWhisperLargeV3Turbo => Some(IVRIT_WHISPER_RECORD),
         TranscriptionModelId::ParakeetUltra => Some(PARAKEET_ULTRA_RECORD),
+        TranscriptionModelId::Orukeet => Some(ORUKEET_RECORD),
         TranscriptionModelId::Nemotron35Asr => Some(NEMOTRON_3_5_ASR_RECORD),
         TranscriptionModelId::GigaAmV3 => Some(GIGAAM_V3_RECORD),
         TranscriptionModelId::NbWhisperMedium => Some(NB_WHISPER_MEDIUM_RECORD),
+        TranscriptionModelId::KbWhisperMedium => Some(KB_WHISPER_MEDIUM_RECORD),
+        TranscriptionModelId::CohereTranscribe2 => Some(COHERE_TRANSCRIBE_2_RECORD),
+        TranscriptionModelId::CohereTranscribe2Nano => Some(COHERE_TRANSCRIBE_2_NANO_RECORD),
         TranscriptionModelId::GraniteSpeech5 => Some(GRANITE_SPEECH_5_RECORD),
         // The catalog's English figures: their dataset, source, and
         // conditions were not recorded.
@@ -225,7 +290,7 @@ pub fn benchmark(model: &ModelDefinition) -> Option<BenchmarkRecord> {
 }
 
 /// Whether `model` may keep a "Most accurate" badge for `language` with
-/// Labs › Benchmark details on: it has a record, and every other
+/// Labs › Model test details on: it has a record, and every other
 /// recommended model for the language that has one is comparable to it.
 pub(crate) fn most_accurate_is_comparable(model: &ModelDefinition, language: &str) -> bool {
     let Some(record) = benchmark(model) else {
@@ -235,6 +300,6 @@ pub(crate) fn most_accurate_is_comparable(model: &ModelDefinition, language: &st
         && choices_for_runtime(language)
             .iter()
             .filter(|choice| choice.model.id != model.id)
-            .filter_map(|choice| benchmark(choice.model))
+            .filter_map(|choice| benchmark(&choice.model))
             .all(|other| record.comparable(&other))
 }

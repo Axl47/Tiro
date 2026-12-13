@@ -5,7 +5,7 @@
 use rune::{El, col, el, row, text};
 
 use super::facts::{
-    self as facts, Entry, State, compact_progress, errors, errors_heading, errors_label, tnum,
+    self as facts, Entry, State, errors, errors_heading, errors_label, progress_line, tnum,
 };
 use super::{self as picker, View};
 use crate::desktop::i18n::{tr, tr_fill};
@@ -18,15 +18,19 @@ const LABEL: f32 = 156.0;
 const PAD: f32 = 24.0;
 const HEAD: f32 = 124.0;
 const ROW: f32 = 40.0;
-const ACTION: f32 = 64.0;
+const ACTION: f32 = 48.0;
 const COLUMNS: usize = 3;
 
 /// The columns: the first three models that speak the language, with the
 /// one being prepared, else the one in use, in the last place when the
-/// three leave it out. `first` (Labs › Model in use first) takes the first
+/// three leave it out. The model in use (`first`) takes the first
 /// column and the rest follow without it.
 fn columns(entries: &[Entry], first: Option<TranscriptionModelId>) -> Vec<&Entry> {
-    let pinned = first.and_then(|id| entries.iter().find(|entry| entry.def.id == id));
+    let pinned = first.and_then(|id| {
+        entries
+            .iter()
+            .find(|entry| entry.def.id == id && entry.supports)
+    });
     let mut shown: Vec<&Entry> = pinned
         .into_iter()
         .chain(
@@ -39,11 +43,11 @@ fn columns(entries: &[Entry], first: Option<TranscriptionModelId>) -> Vec<&Entry
     let left_out = |entry: &&Entry| shown.iter().all(|column| column.def.id != entry.def.id);
     let extra = entries
         .iter()
-        .find(|entry| entry.preparing() && left_out(entry))
+        .find(|entry| entry.supports && entry.preparing() && left_out(entry))
         .or_else(|| {
             entries
                 .iter()
-                .find(|entry| entry.in_use() && left_out(entry))
+                .find(|entry| entry.supports && entry.in_use() && left_out(entry))
         });
     if let Some(extra) = extra {
         if shown.len() == COLUMNS {
@@ -89,18 +93,18 @@ fn measures(ui: &Ui, shown: &[&Entry], language: &str) -> Vec<Measure> {
         label: tr("Wait when you stop"),
         values: shown
             .iter()
-            .map(|entry| facts::wait_label(entry.def))
+            .map(|entry| facts::wait_label(&entry.def))
             .collect(),
         scores: shown
             .iter()
-            .map(|entry| facts::wait_score(entry.def))
+            .map(|entry| facts::wait_score(&entry.def))
             .collect(),
     }];
     // Wrong words only where at least one column was measured in the
     // language, in the first measured column's terms.
     let measured: Vec<_> = shown
         .iter()
-        .map(|entry| errors(entry.def, language))
+        .map(|entry| errors(&entry.def, language))
         .collect();
     if let Some((metric, _)) = measured.iter().flatten().next().copied() {
         let same = |found: &Option<(_, f64)>| found.filter(|(other, _)| *other == metric);
@@ -125,11 +129,11 @@ fn measures(ui: &Ui, shown: &[&Entry], language: &str) -> Vec<Measure> {
         label: tr("Languages"),
         values: shown
             .iter()
-            .map(|entry| facts::languages_label(entry.def))
+            .map(|entry| facts::languages_label(&entry.def))
             .collect(),
         scores: shown
             .iter()
-            .map(|entry| Some(facts::language_count(entry.def) as f64))
+            .map(|entry| Some(facts::language_count(&entry.def) as f64))
             .collect(),
     });
     measures.push(Measure {
@@ -138,7 +142,7 @@ fn measures(ui: &Ui, shown: &[&Entry], language: &str) -> Vec<Measure> {
         values: shown
             .iter()
             .map(|entry| {
-                if facts::reads_vocabulary(ui, entry.def) {
+                if facts::reads_vocabulary(ui, &entry.def) {
                     tr("Yes")
                 } else {
                     "—"
@@ -148,19 +152,7 @@ fn measures(ui: &Ui, shown: &[&Entry], language: &str) -> Vec<Measure> {
             .collect(),
         scores: shown
             .iter()
-            .map(|entry| facts::reads_vocabulary(ui, entry.def).then_some(1.0))
-            .collect(),
-    });
-    measures.push(Measure {
-        key: "download",
-        label: tr("Download"),
-        values: shown
-            .iter()
-            .map(|entry| facts::download_label(entry))
-            .collect(),
-        scores: shown
-            .iter()
-            .map(|entry| Some(-(facts::to_download(entry) as f64)))
+            .map(|entry| facts::reads_vocabulary(ui, &entry.def).then_some(1.0))
             .collect(),
     });
     measures
@@ -206,7 +198,18 @@ pub(super) fn body(ui: &Ui, p: Paint, entries: &[Entry], language: &str) -> El {
     let mut table = row().key("compare").px(PAD).pt(8.0).child(labels);
     for (index, entry) in shown.iter().enumerate() {
         let recommended = entry.recommendation == Some(Recommendation::Recommended);
-        let eyebrow = facts::role(ui, entry, &shown).unwrap_or("");
+        // An eyebrow that a row's bold value already says goes.
+        let eyebrow = match facts::role(ui, entry, &shown) {
+            Some((_, Some(key)))
+                if measures
+                    .iter()
+                    .any(|measure| measure.key == key && measure.best() == Some(index)) =>
+            {
+                ""
+            }
+            Some((label, _)) => label,
+            None => "",
+        };
         let head = col()
             .key("head")
             .h(HEAD)
@@ -220,13 +223,13 @@ pub(super) fn body(ui: &Ui, p: Paint, entries: &[Entry], language: &str) -> El {
                     .color(if recommended { p.accent() } else { p.faint() }),
             )
             .child(
-                text(entry.def.name)
+                text(entry.def.name.as_ref())
                     .key("name")
                     .font(p.k.ty.body_medium)
                     .color(p.text()),
             )
             .child(
-                text(facts::blurb(entry.def))
+                text(facts::blurb(&entry.def))
                     .key("blurb")
                     .font(p.k.ty.caption())
                     .color(p.muted())
@@ -236,7 +239,7 @@ pub(super) fn body(ui: &Ui, p: Paint, entries: &[Entry], language: &str) -> El {
         let mut column = col()
             .key(format!("model{index}"))
             .role("group")
-            .label(entry.def.name)
+            .label(entry.def.name.as_ref())
             .w(width)
             .radius(p.k.radius.lg)
             .child(head);
@@ -259,7 +262,7 @@ pub(super) fn body(ui: &Ui, p: Paint, entries: &[Entry], language: &str) -> El {
         }
         let action = match &entry.state {
             State::InUse => facts::in_use(p),
-            State::Preparing { .. } => compact_progress(p, entry),
+            State::Preparing { .. } => progress_line(p, entry),
             _ if entry.def.available() => facts::choose_button(p, entry, primary == Some(index)),
             _ => el(),
         };
@@ -334,9 +337,9 @@ mod tests {
         crate::transcription::models::picker_models(language)
             .into_iter()
             .map(|(def, recommendation)| Entry {
+                supports: def.supports_language(language),
                 def,
                 recommendation,
-                supports: def.supports_language(language),
                 state: State::NotDownloaded,
             })
             .collect()
@@ -364,6 +367,25 @@ mod tests {
         // Already among the first three: it moves to the front.
         let shown = ids(&columns(&entries, Some(speaking[1])));
         assert_eq!(shown, [speaking[1], speaking[0], speaking[2]]);
+
+        // An English-only active model never displaces Mandarin's three columns.
+        let mut mandarin = self::entries("zh");
+        mandarin
+            .iter_mut()
+            .find(|entry| entry.def.id == TranscriptionModelId::ParakeetUnifiedEnglish)
+            .unwrap()
+            .state = State::InUse;
+        assert_eq!(
+            ids(&columns(
+                &mandarin,
+                Some(TranscriptionModelId::ParakeetUnifiedEnglish)
+            )),
+            [
+                TranscriptionModelId::Qwen3Asr06B,
+                TranscriptionModelId::Qwen3Asr17B,
+                TranscriptionModelId::WhisperLargeV3Turbo,
+            ]
+        );
     }
 
     #[test]

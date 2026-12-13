@@ -17,6 +17,9 @@ use crate::opencode::{
 };
 
 mod read;
+mod terminal;
+
+pub use terminal::{Foreground, Pane, terminal_pane};
 
 /// Pages of newest root sessions read (100 each), besides the exact-folder and by-ID reads.
 pub const SESSION_PAGES: usize = 2;
@@ -24,16 +27,23 @@ pub const SESSION_PAGES: usize = 2;
 const VIEWED_WITHIN_MS: u64 = 30 * 60_000;
 const GHOSTTY: &str = "com.mitchellh.ghostty";
 
+/// A browser tab's URL, given the browser in front or the captured app's process.
+pub type TabUrl = fn(Option<&str>, Option<&str>, Option<i32>) -> Option<String>;
+
 /// The outside steps of looking, swappable in tests.
 #[derive(Clone, Copy)]
 pub struct Senses {
     pub hooks: Hooks,
-    /// The URL of the browser tab in front or captured (AppleScript).
-    pub tab: fn(Option<&str>, Option<&str>) -> Option<String>,
+    /// The URL of the browser tab in front or captured, given the captured app's process
+    /// (macOS reads its Accessibility tree first; AppleScript is the fallback).
+    pub tab: TabUrl,
     /// The port on this Mac that serves `url`, when its host is this Mac.
     pub own_port: fn(&WebUrl) -> Option<u16>,
-    /// The folder and title of a terminal app's focused pane.
-    pub terminal: fn(&str) -> Option<(PathBuf, String)>,
+    /// A terminal app's focused pane, given the captured app's process when known.
+    pub terminal: fn(&str, Option<i32>) -> Option<Pane>,
+    /// Folders and the folder or session captures of a terminal there go to
+    /// (`routing.terminals`).
+    pub terminals: fn() -> Vec<(String, PathBuf)>,
     /// URL prefixes and the folders they serve (`routing.servers`).
     pub servers: fn() -> Vec<(String, PathBuf)>,
     /// URL prefixes and the folder or session their captures go to (`routing.sites`).
@@ -55,6 +65,7 @@ impl Default for Senses {
             tab: super::capture_url,
             own_port,
             terminal: terminal_pane,
+            terminals: || crate::env::get().config.terminal_rules(),
             servers: || crate::env::get().config.server_folders(),
             sites: || crate::env::get().config.site_rules(),
             apps: || crate::env::get().config.app_rules(),
@@ -69,10 +80,28 @@ impl Default for Senses {
 #[derive(Clone, Debug, Default)]
 pub struct Live {
     pub url: Option<String>,
+    /// The captured terminal's project folder, what a `routing.terminals` rule keys on (never
+    /// the home folder or `/`).
+    pub terminal: Option<PathBuf>,
+    /// The git working tree the captured app's executable runs from, when it's an unbundled dev
+    /// build: an `Always…` rule saves it as a folder rule, and 2-pick learning counts it.
+    pub dev_build: Option<PathBuf>,
     pub clues: Vec<Clue>,
     pub candidates: Vec<Candidate>,
     /// Why the sessions couldn't be read, when they couldn't.
     pub error: Option<String>,
+}
+
+impl Live {
+    /// The folder a saved rule keys on: the terminal's project folder, else an unbundled dev
+    /// build's checkout (which `Always…` saves in `routing.terminals` and 2-pick learning
+    /// counts), never one when `bundle_id` names a real app or a general-purpose one.
+    pub fn rule_folder(&self, bundle_id: Option<&str>) -> Option<PathBuf> {
+        self.terminal.clone().or_else(|| {
+            let unbundled = bundle_id.map(str::trim).is_none_or(str::is_empty);
+            unbundled.then(|| self.dev_build.clone()).flatten()
+        })
+    }
 }
 
 /// How long a whole look ([`look_live`]) may take: the tab, the terminal, the sessions and the
@@ -101,65 +130,66 @@ pub fn look_live_by(
     deadline: Instant,
     senses: &Senses,
 ) -> Live {
-    look_live_observed(front, target, pid, deadline, senses, |_| {})
+    look_live_observed(front, target, pid, deadline, senses, |_, _| {})
 }
 
-/// Publishes the locally read URL before any session or page result is needed.
+/// Publishes the locally read URL, and then the terminal's folder, before any session or page
+/// result is needed.
 pub fn look_live_observed(
     front: Option<&str>,
     target: Option<&str>,
     pid: Option<i32>,
     deadline: Instant,
     senses: &Senses,
-    observed: impl FnOnce(Option<&str>),
+    mut observed: impl FnMut(Option<&str>, Option<&Path>),
 ) -> Live {
     let started = Instant::now();
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut url = None;
     let mut clues = Vec::new();
+    let mut pane = None;
+    let mut terminal = None;
+    // The checkout an unbundled dev build runs from: a rule key and clue even with Jev off.
+    let dev_build = pid
+        .and_then(senses.executable)
+        .as_deref()
+        .and_then(super::policy::dev_build_root);
     let mut local = Duration::ZERO;
     let Read {
         mut candidates,
         error,
     } = read::while_looking(senses.hooks.api, left().min(super::LOOK_BUDGET), || {
-        url = (senses.tab)(front, target);
-        observed(url.as_deref());
+        url = (senses.tab)(front, target, pid);
+        observed(url.as_deref(), None);
         clues = url
             .as_deref()
             .filter(|_| !left().is_zero())
             .map(|url| url_clues(url, senses, true))
             .unwrap_or_default();
-        if super::jev::enabled()
-            && let Some(exe) = pid.and_then(senses.executable)
-        {
+        if let Some(exe) = pid.and_then(senses.executable) {
             clues.extend(dev_build_clue(target.or(front), &exe));
         }
         // Read beside the sessions, so its folder's and session's are read too.
         clues.extend(target.and_then(|id| app_rule_clue(id, &(senses.apps)())));
-        if let Some((cwd, title)) = [front, target]
+        pane = [front, target]
             .into_iter()
             .flatten()
             .filter(|_| !left().is_zero())
-            .find_map(|id| (senses.terminal)(id))
-        {
-            clues.push(Clue::new(
-                Source::Terminal,
-                Pointer::Folder(folder_of(&cwd)),
-                format!("the terminal's focused pane is in {}", cwd.display()),
-            ));
-            let title_words = words(&title);
-            if !title_words.is_empty() {
-                clues.push(Clue::new(
-                    Source::Title,
-                    Pointer::Words { words: title_words },
-                    format!("{TERMINAL_TITLE} \"{title}\""),
-                ));
-            }
+            .find_map(|id| (senses.terminal)(id, pid));
+        let mut also = Vec::new();
+        if let Some(pane) = &pane {
+            let (found, folder) = pane_clues(pane, &(senses.terminals)());
+            clues.extend(found);
+            terminal = folder;
+            observed(url.as_deref(), terminal.as_deref());
+            // Read by ID in case the title names no session read.
+            also.extend(pane.argv_session().map(str::to_owned));
         }
         local = started.elapsed();
-        targets(&clues, None, &[])
+        targets(&clues, None, &also)
     });
     let error = read_error(error, candidates.is_empty());
+    clues.extend(pane.and_then(|pane| open_session_clue(&pane, &candidates)));
     let looked = started.elapsed();
     if !left().is_zero() {
         look_at_page(url.as_deref(), &mut clues, &mut candidates, senses);
@@ -173,20 +203,112 @@ pub fn look_live_observed(
     ));
     Live {
         url,
+        terminal,
+        dev_build,
         clues,
         candidates,
         error,
     }
 }
 
-/// How long finding a page's publisher may spend on OpenCode's API (resolving a marker's
-/// subagent session to its root, reading sessions not read yet).
+/// The clues a terminal's focused pane gives before the sessions are read: its folder, its
+/// title's words, and the `routing.terminals` rule covering its folder; and the folder such a
+/// rule keys on.
+pub fn pane_clues(pane: &Pane, terminals: &[(String, PathBuf)]) -> (Vec<Clue>, Option<PathBuf>) {
+    let mut clues = Vec::new();
+    let folder = pane.folder().map(folder_of);
+    if let Some(folder) = &folder
+        && !super::smart::is_home_or_root(&folder.root)
+    {
+        clues.push(Clue::new(
+            Source::Terminal,
+            Pointer::Folder(folder.clone()),
+            format!(
+                "the terminal's focused pane is in {}",
+                folder.path.display()
+            ),
+        ));
+    }
+    let shown = match terminal::tui_title(&pane.title) {
+        terminal::TuiTitle::Session(title) => title,
+        terminal::TuiTitle::Home => "",
+        terminal::TuiTitle::Other => &pane.title,
+    };
+    let title_words = words(shown);
+    if !title_words.is_empty() {
+        clues.push(Clue::new(
+            Source::Title,
+            Pointer::Words { words: title_words },
+            format!("{TERMINAL_TITLE} \"{}\"", pane.title),
+        ));
+    }
+    let root = folder
+        .map(|f| f.root)
+        .filter(|root| super::policy::is_terminal_folder(root));
+    clues.extend(
+        root.as_deref()
+            .and_then(|root| terminal_rule_clue(root, terminals)),
+    );
+    (clues, root)
+}
+
+/// The clue a `routing.terminals` rule covering `folder` gives.
+pub fn terminal_rule_clue(folder: &Path, terminals: &[(String, PathBuf)]) -> Option<Clue> {
+    let (key, to) = super::policy::terminal_rule(folder, terminals)?;
+    Some(Clue::new(
+        Source::TerminalRule,
+        rule_pointer(&to),
+        format!("routing.terminals sends {key} to {}", to.display()),
+    ))
+}
+
+/// The session OpenCode shows in the pane, once the sessions are read: the one its title names
+/// (`OC | <title>`), else the one its command line opened, unless that session's title shows
+/// the TUI has moved on. Nothing on OpenCode's home screen, or when several sessions fit the
+/// title and nothing tells them apart.
+pub fn open_session_clue(pane: &Pane, candidates: &[Candidate]) -> Option<Clue> {
+    if !pane.runs_opencode() {
+        return None;
+    }
+    let opened = pane.argv_session();
+    let (id, how) = match terminal::tui_title(&pane.title) {
+        terminal::TuiTitle::Home => return None,
+        terminal::TuiTitle::Session(shown) => {
+            match terminal::session_titled(shown, candidates, pane.folder(), opened) {
+                terminal::Titled::One(found) => (found.id.clone(), "its title"),
+                terminal::Titled::Several => return None,
+                terminal::Titled::None => {
+                    let opened = opened?;
+                    // Read by ID: when its title is known and isn't the one shown, the TUI has
+                    // moved to a session not read.
+                    if candidates.iter().any(|c| c.id == opened) {
+                        return None;
+                    }
+                    (opened.to_owned(), "its command line")
+                }
+            }
+        }
+        terminal::TuiTitle::Other => (opened?.to_owned(), "its command line"),
+    };
+    Some(Clue::new(
+        Source::TerminalSession,
+        Pointer::Session {
+            id,
+            directory: pane.folder().map(Path::to_path_buf),
+        },
+        format!("OpenCode is open in the captured terminal on this session ({how})"),
+    ))
+}
+
+/// How long finding a page's publisher may spend on OpenCode's API (reading sessions not read
+/// yet).
 const PUBLISHER_BUDGET: Duration = Duration::from_secs(1);
 
 /// When the server behind the tab serves the page from outside its own project (a shared
 /// artifact gallery), or runs inside a folder sessions publish into (`served::content_root`),
 /// the port's clue drops (to [`served::SERVER_ONLY`] or [`served::SERVER_IN_CONTENT`]) and the
-/// page's files give the clues instead: who published them, and the words of their path.
+/// page's files give the clues instead: the session the page names, else who published them,
+/// and the words of their path.
 /// Sessions those name that weren't read are added to `candidates`. Does nothing twice.
 pub fn look_at_page(
     url: Option<&str>,
@@ -194,10 +316,12 @@ pub fn look_at_page(
     candidates: &mut Vec<Candidate>,
     senses: &Senses,
 ) {
-    if clues
-        .iter()
-        .any(|c| matches!(c.source, Source::Publisher | Source::Document))
-    {
+    if clues.iter().any(|c| {
+        matches!(
+            c.source,
+            Source::Signed | Source::Publisher | Source::Document
+        )
+    }) {
         return;
     }
     let Some(port) = clues
@@ -261,19 +385,16 @@ pub fn look_at_page(
     };
     let mut api = super::within(senses.hooks.api, PUBLISHER_BUDGET);
     let mut found = Vec::new();
+    // A page names the session that asked for its captures, a subagent's included.
     if let Some((id, how)) = served::marker(&page) {
-        let id = root_session(&mut api, &id);
-        found.push(
-            Clue::new(
-                Source::Publisher,
-                Pointer::Session {
-                    id,
-                    directory: None,
-                },
-                how,
-            )
-            .worth(served::MARKED),
-        );
+        found.push(Clue::new(
+            Source::Signed,
+            Pointer::Session {
+                id,
+                directory: None,
+            },
+            how,
+        ));
     } else if let (Some(needle), Some((from, to))) = (page.needle(), served::window(&changed)) {
         found.extend(served::writer_clues(
             &changed,
@@ -295,19 +416,6 @@ pub fn look_at_page(
         candidates.extend(read_candidates(&mut api, &[], &missing, 0).candidates);
     }
     clues.extend(found);
-}
-
-/// The root session of `id` (a subagent's session names its parent), or `id` when that can't
-/// be read.
-fn root_session(get: &mut ApiGet, id: &str) -> String {
-    let mut current = id.to_owned();
-    for _ in 0..5 {
-        let Some(parent) = get_session(get, &current).ok().and_then(|s| s.parent_id) else {
-            break;
-        };
-        current = parent;
-    }
-    current
 }
 
 /// Reads the sessions the clues and address could name, within [`super::LOOK_BUDGET`].
@@ -396,8 +504,19 @@ pub fn url_clues(url: &str, senses: &Senses, own_host: bool) -> Vec<Clue> {
     } else {
         None
     };
+    // A loopback host's own URL says which `*.localhost` proxy route to unwrap; a tailnet
+    // name only gives the loopback port it proxies to.
+    let probe = parsed.is_loopback().then(|| parsed.clone()).or_else(|| {
+        port.map(|port| WebUrl {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port,
+        })
+    });
     if let Some(port) = port
-        && let Some(dir) = (senses.hooks.listener_dir)(port)
+        && let Some(dir) = probe
+            .as_ref()
+            .and_then(|probe| (senses.hooks.listener_dir)(probe))
     {
         let via = if port == parsed.port || parsed.is_loopback() {
             format!("port {port}")
@@ -465,8 +584,17 @@ pub fn dev_build_clue(bundle_id: Option<&str>, executable: &Path) -> Option<Clue
 /// The clue a `routing.apps` rule covering `bundle_id` gives.
 pub fn app_rule_clue(bundle_id: &str, apps: &[(String, PathBuf)]) -> Option<Clue> {
     let (key, to) = super::policy::app_rule(bundle_id, apps)?;
+    Some(Clue::new(
+        Source::AppRule,
+        rule_pointer(&to),
+        format!("routing.apps sends {key} to {}", to.display()),
+    ))
+}
+
+/// What an app or terminal rule's target points at: a `ses_` ID, else a folder and its tree.
+fn rule_pointer(to: &Path) -> Pointer {
     let text = to.to_string_lossy();
-    let pointer = if text.starts_with("ses_") && !text.contains('/') {
+    if text.starts_with("ses_") && !text.contains('/') {
         Pointer::Session {
             id: text.into_owned(),
             directory: None,
@@ -474,14 +602,9 @@ pub fn app_rule_clue(bundle_id: &str, apps: &[(String, PathBuf)]) -> Option<Clue
     } else {
         Pointer::Folder(Folder {
             tree: true,
-            ..folder_of(&to)
+            ..folder_of(to)
         })
-    };
-    Some(Clue::new(
-        Source::AppRule,
-        pointer,
-        format!("routing.apps sends {key} to {}", to.display()),
-    ))
+    }
 }
 
 /// The session `text` opens by addressing ("tell scrawl …"), as a [`Source::Named`] clue.
@@ -504,8 +627,10 @@ pub fn named_clue(
     ))
 }
 
-/// A named-address clue for a capture's speech, with Jev routing on.
-fn spoken_address(bundle: &ScrawlBundle, candidates: &[Candidate]) -> Option<Clue> {
+/// A named-address clue for a capture's speech, with Jev routing on. A saved rule doesn't settle
+/// a capture that opens by naming a session ("send this to Deadbolt"): `smart::decide` obeys
+/// [`Source::Named`] ahead of every rule.
+pub fn spoken_address(bundle: &ScrawlBundle, candidates: &[Candidate]) -> Option<Clue> {
     if !super::jev::enabled() {
         return None;
     }
@@ -520,6 +645,7 @@ fn spoken_address(bundle: &ScrawlBundle, candidates: &[Candidate]) -> Option<Clu
 /// OpenCode Desktop showed, the checkout the captured app is built from, and the destination the
 /// recording carries.
 pub fn evidence_for(bundle: &ScrawlBundle, dir: &Path, live: Live) -> Evidence {
+    let terminal = live.rule_folder(bundle.target.bundle_id.as_deref());
     let mut clues = live.clues;
     // The live look already gave the app's rule.
     for clue in bundle_clues(
@@ -538,8 +664,27 @@ pub fn evidence_for(bundle: &ScrawlBundle, dir: &Path, live: Live) -> Evidence {
         candidates: live.candidates,
         now_ms: bundle.created_at_ms,
         url: live.url,
+        terminal,
         sessions_error: live.error,
     }
+}
+
+/// The evidence a page URL alone gives, with the sessions as they are now: what
+/// `hex annotate route --url` shows without a capture. Also says why sessions couldn't be read.
+pub fn evidence_for_url(url: &str, senses: &Senses) -> (Evidence, Option<String>) {
+    let mut clues = url_clues(url, senses, true);
+    let (mut candidates, error) = read_for(&clues, None, senses);
+    look_at_page(Some(url), &mut clues, &mut candidates, senses);
+    let evidence = Evidence {
+        address: None,
+        clues,
+        candidates,
+        now_ms: super::jev::now_ms(),
+        url: Some(url.to_owned()),
+        terminal: None,
+        sessions_error: error.clone(),
+    };
+    (evidence, error)
 }
 
 /// A saved `routing.json`'s evidence with the clues the bundle gives read again under today's
@@ -550,16 +695,22 @@ pub fn replay(saved: Evidence, bundle: &ScrawlBundle, apps: &[(String, PathBuf)]
         .into_iter()
         .filter(|clue| match clue.source {
             Source::Rule
+            | Source::TerminalRule
+            | Source::Signed
             | Source::DevBuild
             | Source::Page
             | Source::Port
             | Source::Publisher
+            | Source::TerminalSession
             | Source::Terminal
             | Source::Document => true,
             Source::Title => clue.note.starts_with(TERMINAL_TITLE),
-            Source::Named | Source::AppRule | Source::Viewed | Source::App | Source::Speech => {
-                false
-            }
+            Source::Named
+            | Source::AppRule
+            | Source::Viewed
+            | Source::App
+            | Source::Speech
+            | Source::LastPick => false,
         })
         .collect();
     clues.extend(bundle_clues(bundle, &saved.candidates, apps));
@@ -668,17 +819,14 @@ pub fn bundle_clues(
 }
 
 fn is_opencode(bundle_id: &str) -> bool {
-    bundle_id
-        .to_ascii_lowercase()
-        .starts_with("ai.opencode.desktop")
+    super::policy::is_opencode_app(bundle_id)
 }
 
 /// Browsers, terminals, OpenCode and the system's own apps: their names say nothing about the
 /// project.
 fn is_tool(bundle_id: &str) -> bool {
-    const PREFIXES: [&str; 8] = [
+    const PREFIXES: [&str; 7] = [
         "com.apple.",
-        "ai.opencode.",
         "com.mitchellh.ghostty",
         "com.googlecode.iterm2",
         "dev.zed.",
@@ -687,7 +835,9 @@ fn is_tool(bundle_id: &str) -> bool {
         "com.tinyspeck.",
     ];
     let id = bundle_id.to_ascii_lowercase();
-    super::browser_kind(&id).is_some() || PREFIXES.iter().any(|p| id.starts_with(p))
+    super::browser_kind(&id).is_some()
+        || super::policy::is_opencode_app(&id)
+        || PREFIXES.iter().any(|p| id.starts_with(p))
 }
 
 /// The checkout the captured app is built from, and whether config named it: `apps`' entry for
@@ -699,14 +849,22 @@ fn app_checkout(
     candidates: &[Candidate],
     apps: &[(String, PathBuf)],
 ) -> Option<(Folder, bool)> {
-    let id = target.bundle_id.as_deref()?.to_ascii_lowercase();
-    let configured = apps
-        .iter()
-        .filter(|(key, _)| {
-            let key = key.to_ascii_lowercase();
-            id == key || id.starts_with(&format!("{key}."))
+    // An unbundled dev build has no bundle ID, but the app's name still names its checkout.
+    let id = target
+        .bundle_id
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let configured = (!id.is_empty())
+        .then(|| {
+            apps.iter()
+                .filter(|(key, _)| {
+                    let key = key.trim().to_ascii_lowercase();
+                    !key.is_empty() && (id == key || id.starts_with(&format!("{key}.")))
+                })
+                .max_by_key(|(key, _)| key.len())
         })
-        .max_by_key(|(key, _)| key.len());
+        .flatten();
     if let Some((_, path)) = configured {
         return Some((folder_of(path), true));
     }
@@ -949,6 +1107,15 @@ pub fn evidence_for_bundle(
         if let Some(clue) = url.as_deref().and_then(|url| rule_clue(url, senses)) {
             evidence.clues.insert(0, clue);
         }
+        // A send a rule settled saved only the rule: the port is read now, so the page is too.
+        if !evidence.clues.iter().any(|c| c.source == Source::Port) {
+            evidence.clues.extend(
+                url.as_deref()
+                    .into_iter()
+                    .flat_map(|url| url_clues(url, senses, true))
+                    .filter(|c| c.source == Source::Port),
+            );
+        }
         look_at_page(
             url.as_deref(),
             &mut evidence.clues,
@@ -967,9 +1134,11 @@ pub fn evidence_for_bundle(
     look_at_page(url.as_deref(), &mut clues, &mut candidates, senses);
     let live = Live {
         url,
+        terminal: None,
         clues,
         candidates,
         error: error.clone(),
+        ..Live::default()
     };
     (evidence_for(bundle, dir, live), error, false)
 }
@@ -1166,24 +1335,6 @@ fn tailscale(args: &[&str]) -> Option<serde_json::Value> {
 
 // MARK: Terminals
 
-/// Ghostty's focused pane: its working directory and title (AppleScript, Ghostty 1.3+). Other
-/// terminals give nothing yet.
-pub fn terminal_pane(bundle_id: &str) -> Option<(PathBuf, String)> {
-    if !bundle_id.eq_ignore_ascii_case(GHOSTTY) {
-        return None;
-    }
-    let script = format!(
-        "tell application id \"{GHOSTTY}\"\nif (count of windows) is 0 then return \"\"\nset t to focused terminal of selected tab of front window\nreturn (working directory of t) & linefeed & (name of t)\nend tell"
-    );
-    let output = run(Command::new("/usr/bin/osascript").args(["-e", &script]))?;
-    let (dir, title) = output
-        .trim_end()
-        .split_once('\n')
-        .unwrap_or((output.trim(), ""));
-    let dir = PathBuf::from(dir.trim());
-    (dir.is_absolute() && dir != Path::new("/")).then(|| (dir, title.trim().to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,21 +1347,21 @@ mod tests {
         let status = serde_json::json!({
             "TCP": {"4948": {"HTTPS": true}},
             "Web": {
-                "studio.example.ts.net:4948": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:4948"}}},
-                "studio.example.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}},
-                "studio.example.ts.net:9000": {"Handlers": {"/": {"Proxy": "https://example.com"}}}
+                "devbox.example.ts.net:4948": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:4948"}}},
+                "devbox.example.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}},
+                "devbox.example.ts.net:9000": {"Handlers": {"/": {"Proxy": "https://example.com"}}}
             }
         });
         assert_eq!(
-            serve_target(&status, "studio.example.ts.net", 4948),
+            serve_target(&status, "devbox.example.ts.net", 4948),
             Some(4948)
         );
         assert_eq!(
-            serve_target(&status, "studio.example.ts.net", 8443),
+            serve_target(&status, "devbox.example.ts.net", 8443),
             Some(3000)
         );
-        assert_eq!(serve_target(&status, "studio.example.ts.net", 9000), None);
-        assert_eq!(serve_target(&status, "studio.example.ts.net", 1), None);
+        assert_eq!(serve_target(&status, "devbox.example.ts.net", 9000), None);
+        assert_eq!(serve_target(&status, "devbox.example.ts.net", 1), None);
         assert_eq!(serve_target(&serde_json::json!({}), "x", 1), None);
     }
 
@@ -1239,13 +1390,13 @@ mod tests {
     fn no_sdk(_: &str) -> Option<Registration> {
         None
     }
-    fn listener(port: u16) -> Option<PathBuf> {
-        (port == 4948).then(|| PathBuf::from("/p/board"))
+    fn listener(url: &WebUrl) -> Option<PathBuf> {
+        (url.port == 4948).then(|| PathBuf::from("/p/board"))
     }
     fn tailnet(url: &WebUrl) -> Option<u16> {
-        (url.host == "studio.example.ts.net").then_some(url.port)
+        (url.host == "devbox.example.ts.net").then_some(url.port)
     }
-    fn no_terminal(_: &str) -> Option<(PathBuf, String)> {
+    fn no_terminal(_: &str, _: Option<i32>) -> Option<Pane> {
         None
     }
     fn api(path: &str, _: Duration) -> Result<Vec<u8>> {
@@ -1277,12 +1428,12 @@ mod tests {
             (parse_url(url)?.origin() == reg.origin).then_some(reg)
         })
     }
-    fn world_listener(port: u16) -> Option<PathBuf> {
+    fn world_listener(url: &WebUrl) -> Option<PathBuf> {
         WORLD.with(|w| {
             w.borrow()
                 .listeners
                 .iter()
-                .find(|(p, _)| *p == port)
+                .find(|(p, _)| *p == url.port)
                 .map(|(_, d)| d.clone())
         })
     }
@@ -1353,9 +1504,9 @@ mod tests {
                 },
             ),
             (
-                "https://studio.ts.net:5173/",
+                "https://devbox.ts.net:5173/",
                 World {
-                    reg: Some(reg("https://studio.ts.net:5173", None, Some("/p/app"))),
+                    reg: Some(reg("https://devbox.ts.net:5173", None, Some("/p/app"))),
                     ..World::default()
                 },
             ),
@@ -1410,7 +1561,7 @@ mod tests {
             ),
             ("http://localhost:9999/", World::default()),
             (
-                "https://studio.ts.net:4321/",
+                "https://devbox.ts.net:4321/",
                 World {
                     listeners: vec![(4321, "/p/app".into())],
                     ..World::default()
@@ -1442,6 +1593,7 @@ mod tests {
                 candidates,
                 now_ms: 0,
                 url: None,
+                terminal: None,
                 sessions_error: None,
             };
             let ladder = destination(&decide(&evidence, Policy::Ladder), Some(url));
@@ -1601,6 +1753,81 @@ mod tests {
             found(&target, &apps),
             Some((PathBuf::from("/p/team-board"), true))
         );
+        // An unbundled dev build has no bundle ID, but its name still finds its checkout.
+        let mut unbundled = bundle.target.clone();
+        unbundled.bundle_id = None;
+        unbundled.app = Some("Rune UI".into());
+        let rune = crate::routing::smart::Candidate {
+            id: "ses_rune".into(),
+            title: "Rune UI".into(),
+            directory: Some(PathBuf::from("/Users/example/code/rune-ui")),
+            repo: None,
+            updated_ms: 0,
+            viewed_ms: None,
+        };
+        assert_eq!(
+            found(&unbundled, &[]),
+            None,
+            "the fixture's sessions don't have that checkout"
+        );
+        assert_eq!(
+            app_checkout(&unbundled, std::slice::from_ref(&rune), &[])
+                .map(|(folder, _)| folder.root),
+            Some(PathBuf::from("/Users/example/code/rune-ui"))
+        );
+    }
+
+    #[test]
+    fn an_opencode_rune_capture_is_about_the_session_not_the_apps_name() {
+        let (mut bundle, saved, _) = fixture(OPENCODE_INTERFACE);
+        bundle.target.app = Some("OpenCode Rune".into());
+        bundle.target.bundle_id = Some("anomaly.opencode-rune".into());
+        let clues = bundle_clues(&bundle, &saved.candidates, &[]);
+        // The app's name no longer leaks "opencode" or "rune" as project words.
+        assert!(
+            !clues
+                .iter()
+                .any(|c| c.source == Source::App && matches!(c.pointer, Pointer::Words { .. })),
+            "no app-name words: {clues:?}"
+        );
+        // It's about OpenCode's own interface or the session it shows, and its own checkout.
+        assert!(clues.iter().any(|c| c.source == Source::Viewed));
+        assert!(clues.iter().any(|c| {
+            c.source == Source::App
+                && matches!(&c.pointer, Pointer::Folder(folder) if folder.root.ends_with("opencode"))
+        }));
+    }
+
+    #[test]
+    fn opencode_rune_and_windows_opencode_are_tools_not_projects() {
+        for id in [
+            "anomaly.opencode-rune",
+            "anomaly.opencode-rune.beta",
+            "com.kitlangton.opencode-rune",
+            "com.kitlangton.opencode-rune-desktop",
+            "ai.opencode.desktop",
+            "opencode.exe",
+            "opencode-desktop.exe",
+            "rune-opencode.exe",
+        ] {
+            assert!(is_opencode(id), "{id}");
+            assert!(is_tool(id), "{id}");
+        }
+        // An explicit `routing.apps` entry for OpenCode is the user's rule, and matches.
+        for id in ["anomaly.opencode-rune", "rune-opencode.exe"] {
+            let apps = vec![(id.to_owned(), PathBuf::from("/code/rune"))];
+            assert_eq!(
+                super::super::policy::app_rule(id, &apps),
+                Some((id.to_owned(), PathBuf::from("/code/rune"))),
+                "{id}"
+            );
+            let clue = super::app_rule_clue(id, &apps).expect("the user's rule");
+            assert_eq!(clue.source, Source::AppRule, "{id}");
+        }
+        // Other apps and near-misses still name their projects.
+        assert!(!is_opencode("anomaly.hex"));
+        assert!(!is_opencode("com.kitlangton.opencode"));
+        assert!(!is_tool("com.example.rune"));
     }
 
     #[test]
@@ -1707,7 +1934,7 @@ mod tests {
         fn apps() -> Vec<(String, PathBuf)> {
             vec![("com.example.board".into(), PathBuf::from("/p/board"))]
         }
-        fn no_tab(_: Option<&str>, _: Option<&str>) -> Option<String> {
+        fn no_tab(_: Option<&str>, _: Option<&str>, _: Option<i32>) -> Option<String> {
             None
         }
         let senses = Senses {
@@ -1737,11 +1964,11 @@ mod tests {
 
     #[test]
     fn a_look_past_its_deadline_skips_what_it_hadnt_begun() {
-        fn slow_tab(_: Option<&str>, _: Option<&str>) -> Option<String> {
+        fn slow_tab(_: Option<&str>, _: Option<&str>, _: Option<i32>) -> Option<String> {
             std::thread::sleep(Duration::from_millis(60));
-            Some("https://studio.example.ts.net:4948/".into())
+            Some("https://devbox.example.ts.net:4948/".into())
         }
-        fn terminal(_: &str) -> Option<(PathBuf, String)> {
+        fn terminal(_: &str, _: Option<i32>) -> Option<Pane> {
             panic!("the terminal is looked at after the deadline")
         }
         let senses = Senses {
@@ -1759,7 +1986,7 @@ mod tests {
         let live = look_live_by(Some("com.brave.Browser"), None, None, deadline, &senses);
         assert_eq!(
             live.url.as_deref(),
-            Some("https://studio.example.ts.net:4948/")
+            Some("https://devbox.example.ts.net:4948/")
         );
         assert!(live.clues.is_empty(), "the tab came too late to look into");
         assert_eq!(
@@ -1782,7 +2009,7 @@ mod tests {
             terminal: no_terminal,
             ..Senses::default()
         };
-        let url = "https://studio.example.ts.net:4948/board";
+        let url = "https://devbox.example.ts.net:4948/board";
         assert!(url_clues(url, &senses, false).is_empty());
         let clues = url_clues(url, &senses, true);
         assert_eq!(clues.len(), 1);
@@ -1795,6 +2022,7 @@ mod tests {
             candidates,
             now_ms: 15,
             url: None,
+            terminal: None,
             sessions_error: None,
         };
         let j = super::super::smart::decide(&evidence, super::super::smart::Policy::Weigh);
@@ -1816,7 +2044,7 @@ mod tests {
 
     #[test]
     fn an_always_rule_makes_its_sites_next_capture_a_saved_rule() {
-        use super::super::policy::saved_rule;
+        use super::super::policy::explicit;
         use super::super::smart::{Decision, Policy, decide};
         let senses = Senses {
             hooks: Hooks {
@@ -1839,12 +2067,13 @@ mod tests {
                 candidates,
                 now_ms: 30,
                 url: Some(url.into()),
+                terminal: None,
                 sessions_error: None,
             };
             decide(&evidence, Policy::Weigh).decision
         };
         assert!(
-            !matches!(judge(), Decision::Send { ref to, .. } if saved_rule(to)),
+            !matches!(judge(), Decision::Send { ref to, .. } if explicit(to)),
             "nothing the person saved covers the site yet"
         );
         // "Always send board.example.com here", as the capsule saves it (to the session
@@ -1861,7 +2090,7 @@ mod tests {
             panic!("the saved rule names the session");
         };
         assert_eq!(to.candidate.id, "ses_board");
-        assert!(saved_rule(&to));
+        assert!(explicit(&to));
     }
 
     // MARK: Pages from a file server
@@ -1876,6 +2105,163 @@ mod tests {
 
     thread_local! {
         static PAGE: std::cell::RefCell<PageWorld> = std::cell::RefCell::default();
+    }
+
+    thread_local! {
+        static PANE: std::cell::RefCell<Option<Pane>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// OpenCode's TUI in `folder` under `title`, started on `ses_other`.
+    fn opencode_pane(folder: &str, title: &str) -> Pane {
+        Pane {
+            cwd: Some(folder.into()),
+            title: title.into(),
+            foreground: Some(Foreground {
+                name: "opencode-cli".into(),
+                args: vec!["opencode-cli".into(), "-s".into(), "ses_other".into()],
+                cwd: Some(folder.into()),
+            }),
+        }
+    }
+
+    /// A look at Ghostty showing `pane`, with `terminals` as `routing.terminals`.
+    fn look_at_pane(pane: Pane, terminals: fn() -> Vec<(String, PathBuf)>) -> Live {
+        fn pane_sense(id: &str, _: Option<i32>) -> Option<Pane> {
+            (id == GHOSTTY).then(|| PANE.with(|p| p.borrow().clone()))?
+        }
+        PANE.with(|p| *p.borrow_mut() = Some(pane));
+        let senses = Senses {
+            hooks: Hooks {
+                sdk: no_sdk,
+                listener_dir: listener,
+                api,
+            },
+            tab: |_, _, _| None,
+            own_port: tailnet,
+            terminal: pane_sense,
+            terminals,
+            sites: Vec::new,
+            apps: Vec::new,
+            aliases: Vec::new,
+            ..Senses::default()
+        };
+        look_live(None, Some(GHOSTTY), None, &senses)
+    }
+
+    fn lead_of(live: &Live) -> (String, Option<Source>) {
+        use super::super::smart::{Basis, Policy, decide};
+        let evidence = Evidence {
+            clues: live.clues.clone(),
+            candidates: live.candidates.clone(),
+            ..Evidence::default()
+        };
+        let judgement = decide(&evidence, Policy::Weigh);
+        let top = &judgement.ranking[0];
+        let source = match top.lead().map(|r| r.basis) {
+            Some(Basis::Clue(source)) => Some(source),
+            _ => None,
+        };
+        (top.candidate.id.clone(), source)
+    }
+
+    #[test]
+    fn the_session_open_in_the_captured_tui_comes_first() {
+        // The pane works in OTHER's folder, but its title shows BOARD: the session wins.
+        let live = look_at_pane(opencode_pane("/q", "OC | BOARD"), Vec::new);
+        assert_eq!(live.terminal.as_deref(), Some(Path::new("/q")));
+        let open = live
+            .clues
+            .iter()
+            .find(|c| c.source == Source::TerminalSession)
+            .expect("the TUI's session");
+        assert!(
+            matches!(&open.pointer, Pointer::Session { id, .. } if id == "ses_board"),
+            "the title follows the TUI past the session its command line named"
+        );
+        assert_eq!(
+            lead_of(&live),
+            ("ses_board".into(), Some(Source::TerminalSession))
+        );
+    }
+
+    #[test]
+    fn a_tui_that_moved_off_its_command_lines_session_names_none() {
+        // Started on `ses_other` ("OTHER"), now showing a session not read: no guess.
+        let live = look_at_pane(
+            opencode_pane("/p/board", "OC | Not a session here"),
+            Vec::new,
+        );
+        assert!(
+            !live
+                .clues
+                .iter()
+                .any(|c| c.source == Source::TerminalSession)
+        );
+        // Showing no title of its own, its command line names it.
+        let live = look_at_pane(opencode_pane("/p/board", "opencode-cli"), Vec::new);
+        assert_eq!(
+            lead_of(&live),
+            ("ses_other".into(), Some(Source::TerminalSession))
+        );
+    }
+
+    #[test]
+    fn opencodes_home_screen_gives_only_its_folder() {
+        let live = look_at_pane(opencode_pane("/p/board", "OpenCode"), Vec::new);
+        assert!(
+            !live
+                .clues
+                .iter()
+                .any(|c| c.source == Source::TerminalSession)
+        );
+        assert!(!live.clues.iter().any(|c| c.source == Source::Title));
+        assert!(live.clues.iter().any(|c| c.source == Source::Terminal));
+        assert_eq!(live.terminal.as_deref(), Some(Path::new("/p/board")));
+    }
+
+    #[test]
+    fn a_shell_at_home_names_no_folder_and_no_rule_key() {
+        let home = crate::user_dirs::home_dir().unwrap();
+        let pane = Pane {
+            cwd: Some(home),
+            title: "zsh".into(),
+            foreground: None,
+        };
+        fn everywhere() -> Vec<(String, PathBuf)> {
+            vec![("/".into(), PathBuf::from("/p/board"))]
+        }
+        let live = look_at_pane(pane, everywhere);
+        assert_eq!(live.terminal, None);
+        assert!(!live.clues.iter().any(|c| matches!(
+            c.source,
+            Source::Terminal | Source::TerminalRule | Source::TerminalSession
+        )));
+    }
+
+    #[test]
+    fn a_terminal_rule_sends_a_folders_captures_by_itself() {
+        fn terminals() -> Vec<(String, PathBuf)> {
+            vec![("/p".into(), PathBuf::from("/p/board"))]
+        }
+        let pane = Pane {
+            cwd: Some("/p/tools".into()),
+            title: "zsh".into(),
+            foreground: None,
+        };
+        let live = look_at_pane(pane, terminals);
+        let evidence = Evidence {
+            clues: live.clues.clone(),
+            candidates: live.candidates.clone(),
+            ..Evidence::default()
+        };
+        let judgement = super::super::smart::decide(&evidence, super::super::smart::Policy::Weigh);
+        match judgement.decision {
+            super::super::smart::Decision::Send { to, .. } => {
+                assert_eq!(to.candidate.id, "ses_board");
+                assert!(super::super::policy::explicit(&to));
+            }
+            other => panic!("expected a send, got {other:?}"),
+        }
     }
 
     fn page_servers() -> Vec<(String, PathBuf)> {
@@ -1894,9 +2280,10 @@ mod tests {
                 listener_dir: listener,
                 api: down,
             },
-            tab: |_, _| None,
+            tab: |_, _, _| None,
             own_port: tailnet,
             terminal: no_terminal,
+            terminals: Vec::new,
             servers: page_servers,
             sites: Vec::new,
             apps: Vec::new,
@@ -1988,7 +2375,8 @@ mod tests {
         }
     }
 
-    /// A page that names its session (a subagent's, here) goes there, whatever the history says.
+    /// A page that names its session (a subagent's, here) goes to that session, not its parent,
+    /// whatever the history says.
     #[test]
     fn a_marked_page_names_its_publisher() {
         fn api(path: &str, _: Duration) -> Result<Vec<u8>> {
@@ -2040,8 +2428,90 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         let judgement = decide(&evidence, Policy::Weigh);
         match &judgement.decision {
-            Decision::Send { to, .. } => assert_eq!(to.candidate.id, HEX),
+            Decision::Send { to, .. } => assert_eq!(to.candidate.id, "ses_child"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    thread_local! {
+        static GALLERY: std::cell::RefCell<PathBuf> = std::cell::RefCell::default();
+    }
+
+    /// A `routing.sites` rule for a whole gallery host once sent pages a session had signed to
+    /// another session. The gallery runs in a repository whose
+    /// `artifacts` folder is a symlink to another disk, so the page wasn't found either.
+    #[cfg(unix)]
+    #[test]
+    fn a_signed_page_beats_a_rule_for_its_whole_host() {
+        use super::super::policy::explicit;
+        fn gallery(url: &WebUrl) -> Option<PathBuf> {
+            (url.port == 8444).then(|| GALLERY.with(|g| g.borrow().clone()))
+        }
+        fn host_rule() -> Vec<(String, PathBuf)> {
+            vec![(
+                "https://devbox.example.ts.net:8444".into(),
+                PathBuf::from("ses_ruled"),
+            )]
+        }
+        fn down(_: &str, _: Duration) -> Result<Vec<u8>> {
+            anyhow::bail!("no server in tests")
+        }
+        let base =
+            std::env::temp_dir().join(format!("scrawl-signed-{}", crate::util::make_bundle_id()));
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        let server = home.join("tools/gallery");
+        std::fs::create_dir_all(&server).unwrap();
+        let disk = base.join("disk/artifacts");
+        let page = disk.join("2026-01-02-demo/examples/queue/index.html");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(
+            &page,
+            r#"<head><meta name="opencode-session" content="ses_signer"></head>"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&disk, home.join("artifacts")).unwrap();
+        GALLERY.with(|g| *g.borrow_mut() = server.clone());
+        let senses = Senses {
+            hooks: Hooks {
+                sdk: no_sdk,
+                listener_dir: gallery,
+                api: down,
+            },
+            tab: |_, _, _| None,
+            own_port: tailnet,
+            terminal: no_terminal,
+            servers: Vec::new,
+            sites: host_rule,
+            apps: Vec::new,
+            terminals: Vec::new,
+            aliases: Vec::new,
+            writes: |_, _, _| Vec::new(),
+            executable: |_| None,
+        };
+        let url = "https://devbox.example.ts.net:8444/2026-01-02-demo/examples/queue/";
+        let mut clues = url_clues(url, &senses, true);
+        assert!(clues.iter().any(|c| c.source == Source::Rule));
+        let mut candidates = Vec::new();
+        look_at_page(Some(url), &mut clues, &mut candidates, &senses);
+        std::fs::remove_dir_all(base).unwrap();
+        let evidence = Evidence {
+            clues,
+            candidates,
+            address: None,
+            now_ms: 0,
+            url: Some(url.into()),
+            terminal: None,
+            sessions_error: None,
+        };
+        let judgement = decide(&evidence, Policy::Weigh);
+        let text = explain(&evidence, &judgement);
+        match &judgement.decision {
+            Decision::Send { to, .. } => {
+                assert_eq!(to.candidate.id, "ses_signer", "{text}");
+                assert!(explicit(to), "{text}");
+            }
+            other => panic!("{other:?}\n{text}"),
         }
     }
 
@@ -2107,7 +2577,7 @@ mod tests {
         });
         let mut evidence = replay(saved, &bundle, &[]);
         look_at_page(
-            Some("https://studio.example.ts.net:4660/"),
+            Some("https://devbox.example.ts.net:4660/"),
             &mut evidence.clues,
             &mut evidence.candidates,
             &page_senses(),
@@ -2118,7 +2588,7 @@ mod tests {
     }
 
     /// Nine captures of the onboarding story (`:4660`, a server running in
-    /// `~/code/home/artifacts/2026-10-20-onboarding/story`) went to HOME, the newest session in
+    /// `~/projects/workspace/artifacts/onboarding-demo/story`) went to HOME, the newest session in
     /// the repository around it. KNOBS wrote the story; HOME's subagent only added its assets.
     #[test]
     fn a_server_running_inside_artifacts_goes_to_whoever_wrote_it() {

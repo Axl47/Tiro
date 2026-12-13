@@ -83,18 +83,32 @@ pub(super) struct Export {
     pub(super) crop: Option<Rect>,
 }
 
+/// The marks couldn't be drawn over the shot, so nothing left the editor:
+/// a shot never goes out without the marks its preview shows.
+#[derive(Debug)]
+pub(super) struct MarksNotDrawn(pub(super) anyhow::Error);
+
+impl std::fmt::Display for MarksNotDrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not draw the marks: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for MarksNotDrawn {}
+
 impl Export {
     /// The edited shot as a PNG: cropped, with its marks drawn as the
-    /// editor draws them, at the shot's own pixels.
+    /// editor draws them, at the shot's own pixels. When the marks can't
+    /// be drawn it fails with [`MarksNotDrawn`] rather than give the shot
+    /// without them.
     pub(super) fn png(&self) -> anyhow::Result<Vec<u8>> {
         let rect = marks::pixel_rect(self.crop, self.size);
         let rgba = if self.marks.is_empty() {
             marks::crop(&self.rgba, self.size[0], rect)
+        } else if self.marks.iter().all(|m| matches!(m, Mark::Image(_))) {
+            super::image_layer::composite_all_images(&self.rgba, self.size, rect, &self.marks)
         } else {
-            self.render(rect).unwrap_or_else(|error| {
-                tracing::warn!(%error, "exporting the screenshot without its marks");
-                marks::crop(&self.rgba, self.size[0], rect)
-            })
+            self.render(rect).map_err(MarksNotDrawn)?
         };
         encode(rect[2], rect[3], &rgba, self.scale)
     }
@@ -110,6 +124,13 @@ impl Export {
         );
         while self.image.pixels().size() == (0, 0) {
             std::thread::yield_now();
+        }
+        for mark in &self.marks {
+            if let Mark::Image(img) = mark {
+                while img.image.pixels().size() == (0, 0) {
+                    std::thread::yield_now();
+                }
+            }
         }
         let [x, y, w, h] = rect;
         let state = ExportView {
@@ -151,26 +172,128 @@ fn encode(width: u32, height: u32, rgba: &[u8], _scale: f32) -> anyhow::Result<V
     Ok(bytes)
 }
 
+/// `png` to `out`; a send says `words`, or [`SEND_TEXT`] without any.
 #[cfg(target_os = "macos")]
-pub(super) fn deliver(out: &Out, png: &[u8]) -> anyhow::Result<()> {
+pub(super) fn deliver(out: &Out, png: &[u8], words: &str) -> anyhow::Result<()> {
     use crate::screenshots::save;
     match out {
         Out::Copy => save::copy(png, None),
-        Out::Save => {
-            let folder = crate::app_settings::screenshot_settings().folder();
-            save::write(&folder, png).map(|_| ())
-        }
+        Out::Save(path) => save::write_to(path, png),
         Out::Send(dest) => {
-            let folder = std::env::temp_dir().join("hex-screenshots");
+            let folder = scratch();
             let path = save::write(&folder, png)?;
-            crate::capture_host::send_image(&dest.session, SEND_TEXT, &path)
+            let text = if words.is_empty() { SEND_TEXT } else { words };
+            crate::capture_host::send_image(&dest.session, text, &path)
+        }
+        Out::Preview => {
+            let folder = scratch();
+            let path = save::write(&folder, png)?;
+            crate::rune_ui::screenshot_thumbnail::files::open_in_preview_sync(&path)
         }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn deliver(_: &Out, _: &[u8]) -> anyhow::Result<()> {
-    anyhow::bail!("the screenshot editor exports on macOS only")
+pub(super) fn deliver(out: &Out, png: &[u8], _: &str) -> anyhow::Result<()> {
+    match out {
+        Out::Preview => {
+            let folder = std::env::temp_dir().join("hex-screenshots");
+            std::fs::create_dir_all(&folder)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let path = folder.join(format!("hex-preview-{stamp}.png"));
+            std::fs::write(&path, png)?;
+            crate::rune_ui::screenshot_thumbnail::files::open_in_preview_sync(&path)
+        }
+        _ => anyhow::bail!("the screenshot editor exports on macOS only"),
+    }
+}
+
+/// What a recording's export needs, taken from the editor.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) struct ClipExport {
+    pub(super) movie: std::path::PathBuf,
+    /// The span kept, when it's less than the whole recording.
+    pub(super) trim: Option<[u64; 2]>,
+    /// How it's made smaller; none keeps it as recorded.
+    pub(super) shrink: Option<super::clip::Shrink>,
+    pub(super) length_ms: u64,
+    /// The contact sheet's RGBA and size.
+    pub(super) sheet: Option<(u32, u32, Vec<u8>)>,
+    pub(super) words: String,
+}
+
+impl ClipExport {
+    /// The span kept, as a movie: copied as a file, saved in the
+    /// screenshots folder, or sent as its contact sheet with its words and
+    /// the movie's path. `progress` hears how far a shrink is.
+    #[cfg(target_os = "macos")]
+    pub(super) fn deliver(&self, out: &Out, progress: &mut dyn FnMut(f64)) -> anyhow::Result<()> {
+        use crate::screenshots::save;
+        match out {
+            Out::Copy => {
+                let movie = self.written(progress)?;
+                save::copy_saved(&movie, true)
+            }
+            Out::Save(path) => {
+                super::clip::write_span(&self.movie, self.trim, self.shrink, path, progress)
+            }
+            Out::Send(dest) => {
+                let movie = self.written(progress)?;
+                let (w, h, rgba) = self
+                    .sheet
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("the recording has no frames"))?;
+                let sheet = save::write(&scratch(), &encode(*w, *h, rgba, 1.0)?)?;
+                let text = clip_text(&self.words, &movie, self.length_ms);
+                crate::capture_host::send_image(&dest.session, &text, &sheet)
+            }
+            Out::Preview => {
+                let movie = self.written(progress)?;
+                crate::rune_ui::screenshot_thumbnail::files::open_in_preview_sync(&movie)
+            }
+        }
+    }
+
+    /// The movie to copy or send: the recording itself when it's kept
+    /// whole as recorded, which is already saved, else a new one beside
+    /// the editor's other exports.
+    #[cfg(target_os = "macos")]
+    fn written(&self, progress: &mut dyn FnMut(f64)) -> anyhow::Result<std::path::PathBuf> {
+        if self.trim.is_none() && self.shrink.is_none() {
+            return Ok(self.movie.clone());
+        }
+        let movie = crate::screenshots::save::recording_path(&scratch());
+        super::clip::write_span(&self.movie, self.trim, self.shrink, &movie, progress)?;
+        Ok(movie)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn deliver(&self, _: &Out, _: &mut dyn FnMut(f64)) -> anyhow::Result<()> {
+        anyhow::bail!("recordings export on macOS only")
+    }
+}
+
+/// Where copied and sent exports are written: they aren't saves.
+#[cfg(target_os = "macos")]
+fn scratch() -> std::path::PathBuf {
+    std::env::temp_dir().join("hex-screenshots")
+}
+
+/// What a sent recording says: its words, then where its movie is.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn clip_text(words: &str, movie: &std::path::Path, length_ms: u64) -> String {
+    let line = format!(
+        "Screen recording ({}): {}",
+        super::clip::duration_label(length_ms),
+        movie.display()
+    );
+    if words.trim().is_empty() {
+        line
+    } else {
+        format!("{}\n\n{line}", words.trim())
+    }
 }
 
 /// Reads the open sessions into the list, on its own thread.

@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+pub(crate) mod date;
+
 use serde::Deserialize;
 use url::Url;
 
@@ -136,15 +138,15 @@ impl CallProvider {
         }
     }
 
-    /// The Detected calls key whose Ask / Always record / Never offer
-    /// choice applies to this service's calls.
+    /// The key the Calls sheet saves this service's answer under (Ask each
+    /// time, Always record, or Don't offer).
     pub fn choice_key(self) -> Option<&'static str> {
         match self {
             Self::Zoom => Some("us.zoom.xos"),
             Self::GoogleMeet => Some("meet.google.com"),
             Self::Teams => Some("com.microsoft.teams2"),
             Self::Slack => Some("com.tinyspeck.slackmacgap"),
-            Self::Webex => None,
+            Self::Webex => Some("com.webex.meetingmanager"),
         }
     }
 
@@ -155,7 +157,8 @@ impl CallProvider {
             Self::Zoom => Some("us.zoom.xos"),
             Self::Teams => Some("com.microsoft.teams2"),
             Self::Slack => Some("com.tinyspeck.slackmacgap"),
-            Self::GoogleMeet | Self::Webex => None,
+            Self::Webex => Some("com.webex.meetingmanager"),
+            Self::GoogleMeet => None,
         }
     }
 
@@ -168,15 +171,16 @@ impl CallProvider {
             Self::Teams => &[
                 "com.microsoft.teams2",
                 "teams.microsoft.com",
+                "teams.cloud.microsoft",
                 "teams.live.com",
             ],
             Self::Slack => &["com.tinyspeck.slackmacgap", "app.slack.com"],
-            Self::Webex => &["webex.com"],
+            Self::Webex => &["com.webex.meetingmanager", "webex.com"],
         }
     }
 
     /// The service a recorded meeting's app names: the exact label detection
-    /// or a calendar reminder records (`Zoom`, `Slack Huddle`), or a browser
+    /// or a calendar reminder records (`Zoom`, `Slack huddle`), or a browser
     /// call's website host, which matches a service's host or its
     /// subdomains. `None` for any other app or website.
     pub fn from_meeting_app(app: &str) -> Option<Self> {
@@ -191,7 +195,7 @@ impl CallProvider {
         let site = app.strip_prefix("www.").unwrap_or(app);
         ALL.into_iter().find(|provider| {
             app == provider.label()
-                || (*provider == Self::Slack && app == "Slack Huddle")
+                || (*provider == Self::Slack && (app == "Slack huddle" || app == "Slack Huddle"))
                 || provider
                     .detection_keys()
                     .iter()
@@ -271,6 +275,7 @@ pub fn meetings(events: &[CalendarEvent], includes: impl Fn(&str) -> bool) -> Ve
         .map(CalendarMeeting::from_event)
         .collect::<Vec<_>>();
     meetings.sort_by_key(|meeting| meeting.start_ms);
+    meetings.truncate(MAX_EVENTS as usize);
     meetings
 }
 
@@ -297,7 +302,10 @@ fn links(text: &str) -> impl Iterator<Item = Url> + '_ {
     let mut rest = text;
     std::iter::from_fn(move || {
         loop {
-            let start = rest.find("http")?;
+            let start = rest
+                .as_bytes()
+                .windows(4)
+                .position(|bytes| bytes.eq_ignore_ascii_case(b"http"))?;
             let candidate = &rest[start..];
             let end = candidate
                 .find(|character: char| {
@@ -336,7 +344,9 @@ fn classify(url: &Url) -> Option<CallLink> {
         CallProvider::Zoom
     } else if host == "meet.google.com" && is_meet_path(&path) {
         CallProvider::GoogleMeet
-    } else if (host_is(&host, "teams.microsoft.com") || host_is(&host, "teams.live.com"))
+    } else if (host_is(&host, "teams.microsoft.com")
+        || host_is(&host, "teams.cloud.microsoft")
+        || host_is(&host, "teams.live.com"))
         && (path.starts_with("/l/meetup-join/") || path.starts_with("/meet/"))
     {
         CallProvider::Teams
@@ -442,6 +452,25 @@ impl ReminderScheduler {
         }
     }
 
+    /// The meeting was joined somewhere other than its reminder, such as the
+    /// menu bar. Records the occurrence as already reminded so it never
+    /// pops, and closes the showing reminder when it is this one, returning
+    /// its occurrence so the capsule withdraws.
+    pub fn joined_elsewhere(&mut self, meeting: &CalendarMeeting) -> Option<String> {
+        let occurrence = meeting.occurrence();
+        self.reminded.insert(occurrence.clone(), meeting.end_ms);
+        if self
+            .showing
+            .as_ref()
+            .is_some_and(|(showing, _)| showing.occurrence() == occurrence)
+        {
+            self.showing = None;
+            Some(occurrence)
+        } else {
+            None
+        }
+    }
+
     /// Reminders were turned off or a recording started: forget the showing
     /// one, returning its occurrence.
     pub fn clear(&mut self) -> Option<String> {
@@ -449,24 +478,78 @@ impl ReminderScheduler {
     }
 }
 
-/// The meeting happening now that a detected call belongs to: one whose
-/// link names the call's service, from its reminder lead until it ends.
-pub fn current_for_call<'a>(
-    meetings: &'a [CalendarMeeting],
-    keys: &[&str],
+/// How early a call may match a meeting that hasn't started.
+pub const MATCH_LEAD_MS: i64 = 15 * 60 * 1_000;
+
+/// The one meeting a call belongs to, or `None` when the calendar cannot say.
+///
+/// A meeting matches when it is in progress (from [`MATCH_LEAD_MS`] before its
+/// start until it ends) or starts within that lead. A link naming the call's
+/// own service is the strongest evidence and wins even over a meeting already
+/// in progress, while a link naming another service rules its event out: a
+/// Zoom call never becomes a Google Meet event. Among what remains, exactly
+/// one meeting must stand out, one in progress before one still to start. Two
+/// overlapping meetings with nothing to tell them apart match nothing, so a
+/// recording is never titled from the wrong event.
+pub fn match_active_meeting(
+    meetings: &[CalendarMeeting],
     now_ms: i64,
-    lead_ms: i64,
+    provider: Option<CallProvider>,
+) -> Option<&CalendarMeeting> {
+    let candidates = meetings
+        .iter()
+        .filter(|meeting| {
+            // An event with no length still matches around its start.
+            let end_ms = meeting.end_ms.max(meeting.start_ms + MATCH_LEAD_MS);
+            meeting.start_ms - MATCH_LEAD_MS <= now_ms && now_ms <= end_ms
+        })
+        .collect::<Vec<_>>();
+    let Some(provider) = provider else {
+        return one_by_phase(&candidates, now_ms);
+    };
+    let linked = candidates
+        .iter()
+        .copied()
+        .filter(|meeting| {
+            meeting
+                .link
+                .as_ref()
+                .is_some_and(|link| link.provider == provider)
+        })
+        .collect::<Vec<_>>();
+    if !linked.is_empty() {
+        return one_by_phase(&linked, now_ms);
+    }
+    let compatible = candidates
+        .iter()
+        .copied()
+        .filter(|meeting| {
+            meeting
+                .link
+                .as_ref()
+                .is_none_or(|link| link.provider == provider)
+        })
+        .collect::<Vec<_>>();
+    one_by_phase(&compatible, now_ms)
+}
+
+/// The one meeting in progress among `candidates`, else the one still to
+/// start; `None` unless that is exactly one.
+fn one_by_phase<'a>(
+    candidates: &[&'a CalendarMeeting],
+    now_ms: i64,
 ) -> Option<&'a CalendarMeeting> {
-    meetings.iter().find(|meeting| {
-        now_ms >= meeting.start_ms - lead_ms.max(5 * 60 * 1_000)
-            && now_ms < meeting.end_ms
-            && meeting.link.as_ref().is_some_and(|link| {
-                link.provider
-                    .detection_keys()
-                    .iter()
-                    .any(|known| keys.iter().any(|key| key_matches(key, known)))
-            })
-    })
+    let ongoing = candidates
+        .iter()
+        .copied()
+        .filter(|meeting| meeting.start_ms <= now_ms)
+        .collect::<Vec<_>>();
+    let phase: &[&CalendarMeeting] = if ongoing.is_empty() {
+        candidates
+    } else {
+        &ongoing
+    };
+    (phase.len() == 1).then(|| phase[0])
 }
 
 /// Whether a detected call's app bundle ID or website host is `known`.
@@ -615,19 +698,15 @@ mod native {
     }
 
     pub fn open_privacy_settings() {
-        if let Err(error) = std::process::Command::new("/usr/bin/open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")
-            .spawn()
-        {
-            tracing::warn!(%error, "could not open Calendars privacy settings");
-        }
+        super::open_in_background(
+            "/usr/bin/open",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+        );
     }
 
     /// Opens a meeting's call link in its app or the browser.
     pub fn open_link(url: &str) {
-        if let Err(error) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
-            tracing::warn!(%error, "could not open the meeting link");
-        }
+        super::open_in_background("/usr/bin/open", url);
     }
 }
 
@@ -654,12 +733,27 @@ mod native {
     /// Opens a meeting's call link in its app or the browser.
     pub fn open_link(url: &str) {
         #[cfg(target_os = "linux")]
-        let opened = std::process::Command::new("xdg-open").arg(url).spawn();
+        super::open_in_background("xdg-open", url);
         #[cfg(target_os = "windows")]
-        let opened = std::process::Command::new("explorer.exe").arg(url).spawn();
-        if let Err(error) = opened {
-            tracing::warn!(%error, "could not open the meeting link");
-        }
+        super::open_in_background("explorer.exe", url);
+    }
+}
+
+/// Reap launchers off the UI thread, including ones that wait for a browser.
+fn open_in_background(program: &'static str, argument: &str) {
+    let argument = argument.to_owned();
+    if let Err(error) = std::thread::Builder::new()
+        .name("calendar-open".into())
+        .spawn(move || {
+            if let Err(error) = crate::desktop::background_process::command(program)
+                .arg(argument)
+                .status()
+            {
+                tracing::warn!(%error, "could not open the calendar link");
+            }
+        })
+    {
+        tracing::warn!(%error, "could not start the calendar launcher");
     }
 }
 
@@ -786,7 +880,7 @@ mod tests {
             ),
             (
                 "location",
-                "Zoom: https://zoom.us/my/kit.",
+                "Zoom: https://zoom.us/my/alex.",
                 CallProvider::Zoom,
             ),
             (
@@ -810,13 +904,18 @@ mod tests {
                 CallProvider::Teams,
             ),
             (
+                "notes",
+                "https://teams.cloud.microsoft/meet/93123456",
+                CallProvider::Teams,
+            ),
+            (
                 "url",
                 "https://app.slack.com/huddle/T012AB3C4/C012AB3C4",
                 CallProvider::Slack,
             ),
             (
                 "notes",
-                "(https://acme.webex.com/meet/kit)",
+                "(https://acme.webex.com/meet/alex)",
                 CallProvider::Webex,
             ),
             (
@@ -888,6 +987,40 @@ mod tests {
         assert_eq!(scheduler.poll(&meetings, 99 * MINUTE + 500, MINUTE), None);
         scheduler.answered(&meetings[0].occurrence());
         assert_eq!(scheduler.poll(&meetings, 100 * MINUTE, MINUTE), None);
+    }
+
+    #[test]
+    fn joining_elsewhere_before_the_lead_time_never_reminds() {
+        let mut scheduler = ReminderScheduler::default();
+        let meetings = [meeting("sync", 100)];
+        assert_eq!(scheduler.joined_elsewhere(&meetings[0]), None);
+        // The occurrence was joined already: its lead time, start, and late
+        // grace never show a reminder.
+        assert_eq!(scheduler.poll(&meetings, 99 * MINUTE, MINUTE), None);
+        assert_eq!(scheduler.poll(&meetings, 100 * MINUTE, MINUTE), None);
+        assert_eq!(scheduler.poll(&meetings, 104 * MINUTE, MINUTE), None);
+        // A moved meeting is a new occurrence, which may remind again.
+        let moved = [meeting("sync", 110)];
+        assert!(matches!(
+            scheduler.poll(&moved, 109 * MINUTE, MINUTE),
+            Some(ReminderUpdate::Show(_))
+        ));
+    }
+
+    #[test]
+    fn joining_elsewhere_while_showing_withdraws_it_for_good() {
+        let mut scheduler = ReminderScheduler::default();
+        let meetings = [meeting("sync", 100)];
+        assert!(matches!(
+            scheduler.poll(&meetings, 99 * MINUTE, MINUTE),
+            Some(ReminderUpdate::Show(_))
+        ));
+        assert_eq!(
+            scheduler.joined_elsewhere(&meetings[0]),
+            Some(meetings[0].occurrence())
+        );
+        // Nothing shows, and the answered occurrence never comes back.
+        assert_eq!(scheduler.poll(&meetings, 99 * MINUTE + 500, MINUTE), None);
     }
 
     #[test]
@@ -1065,6 +1198,7 @@ mod tests {
             ("www.zoom.us", CallProvider::Zoom),
             ("meet.google.com", CallProvider::GoogleMeet),
             ("teams.microsoft.com", CallProvider::Teams),
+            ("teams.cloud.microsoft", CallProvider::Teams),
             ("app.slack.com", CallProvider::Slack),
             ("acme.webex.com", CallProvider::Webex),
         ] {
@@ -1088,36 +1222,155 @@ mod tests {
         }
     }
 
+    fn linked(id: &str, start_minute: i64, provider: CallProvider) -> CalendarMeeting {
+        let mut meeting = meeting(id, start_minute);
+        meeting.link = Some(CallLink {
+            provider,
+            url: "https://example.test/call".into(),
+        });
+        meeting
+    }
+
+    fn matched(
+        meetings: &[CalendarMeeting],
+        now_ms: i64,
+        provider: Option<CallProvider>,
+    ) -> Option<String> {
+        match_active_meeting(meetings, now_ms, provider).map(|meeting| meeting.id.clone())
+    }
+
     #[test]
-    fn a_detected_call_belongs_to_the_current_meeting_on_its_service() {
-        let mut zoom = meeting("zoom", 100);
-        zoom.link = Some(CallLink {
-            provider: CallProvider::Zoom,
-            url: "https://zoom.us/j/1".into(),
-        });
-        let mut meet = meeting("meet", 100);
-        meet.link = Some(CallLink {
-            provider: CallProvider::GoogleMeet,
-            url: "https://meet.google.com/abc-defg-hij".into(),
-        });
-        let meetings = vec![meeting("no-link", 100), zoom, meet];
-        let found = |keys: &[&str], now| {
-            current_for_call(&meetings, keys, now, MINUTE).map(|meeting| meeting.id.clone())
-        };
+    fn a_call_matches_the_one_meeting_its_link_names() {
+        let meetings = [
+            meeting("no-link", 100),
+            linked("zoom", 100, CallProvider::Zoom),
+            linked("meet", 100, CallProvider::GoogleMeet),
+        ];
         assert_eq!(
-            found(&["us.zoom.xos"], 101 * MINUTE).as_deref(),
+            matched(&meetings, 101 * MINUTE, Some(CallProvider::Zoom)).as_deref(),
             Some("zoom")
         );
         assert_eq!(
-            found(&["com.google.Chrome", "meet.google.com"], 99 * MINUTE).as_deref(),
+            matched(&meetings, 101 * MINUTE, Some(CallProvider::GoogleMeet)).as_deref(),
             Some("meet")
         );
+        // Without a provider the overlap is ambiguous, never a guess.
+        assert_eq!(matched(&meetings, 101 * MINUTE, None), None);
+    }
+
+    #[test]
+    fn a_link_wins_even_when_another_meeting_is_already_under_way() {
+        let meetings = [
+            meeting("in-person", 90),
+            linked("zoom", 105, CallProvider::Zoom),
+        ];
         assert_eq!(
-            found(&["us02web.zoom.us"], 101 * MINUTE).as_deref(),
+            matched(&meetings, 100 * MINUTE, Some(CallProvider::Zoom)).as_deref(),
             Some("zoom")
         );
-        assert_eq!(found(&["com.apple.FaceTime"], 101 * MINUTE), None);
-        assert_eq!(found(&["us.zoom.xos"], 131 * MINUTE), None);
-        assert_eq!(found(&["us.zoom.xos"], 90 * MINUTE), None);
+    }
+
+    #[test]
+    fn one_active_or_starting_meeting_matches_without_a_provider() {
+        let meetings = [meeting("sync", 100)];
+        // In progress.
+        assert_eq!(
+            matched(&meetings, 100 * MINUTE, None).as_deref(),
+            Some("sync")
+        );
+        assert_eq!(
+            matched(&meetings, 129 * MINUTE, None).as_deref(),
+            Some("sync")
+        );
+        // About to start, up to the fifteen-minute lead.
+        assert_eq!(
+            matched(&meetings, 90 * MINUTE, None).as_deref(),
+            Some("sync")
+        );
+        assert_eq!(
+            matched(&meetings, 85 * MINUTE, None).as_deref(),
+            Some("sync")
+        );
+        assert_eq!(matched(&meetings, 85 * MINUTE - 1, None), None);
+        // Ended: an old meeting never titles a new call.
+        assert_eq!(matched(&meetings, 130 * MINUTE + 1, None), None);
+    }
+
+    #[test]
+    fn a_meeting_linked_to_another_service_never_matches() {
+        let meetings = [linked("meet", 100, CallProvider::GoogleMeet)];
+        assert_eq!(
+            matched(&meetings, 101 * MINUTE, Some(CallProvider::Zoom)),
+            None
+        );
+        // Two meetings of another service are still nothing to a Zoom call.
+        let meetings = [
+            linked("meet-a", 100, CallProvider::GoogleMeet),
+            linked("meet-b", 100, CallProvider::GoogleMeet),
+        ];
+        assert_eq!(
+            matched(&meetings, 101 * MINUTE, Some(CallProvider::Zoom)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_linkless_meeting_matches_a_call_only_when_nothing_contradicts_it() {
+        // The Zoom call's own event isn't in the calendar read: the one
+        // unlinked meeting is all there is, so it may name the call.
+        let meetings = [meeting("workshop", 100)];
+        assert_eq!(
+            matched(&meetings, 101 * MINUTE, Some(CallProvider::Zoom)).as_deref(),
+            Some("workshop")
+        );
+        // A Google Meet event rules itself out; the unlinked one remains.
+        let meetings = [
+            linked("meet", 100, CallProvider::GoogleMeet),
+            meeting("workshop", 100),
+        ];
+        assert_eq!(
+            matched(&meetings, 101 * MINUTE, Some(CallProvider::Zoom)).as_deref(),
+            Some("workshop")
+        );
+    }
+
+    #[test]
+    fn two_overlapping_meetings_leave_an_unlinked_call_unmatched() {
+        let meetings = [meeting("design", 100), meeting("standup", 100)];
+        assert_eq!(matched(&meetings, 101 * MINUTE, None), None);
+        // Nor does a provider with no matching link pick one of them.
+        assert_eq!(
+            matched(&meetings, 101 * MINUTE, Some(CallProvider::Teams)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_meeting_in_progress_wins_over_one_starting_soon() {
+        let meetings = [meeting("now", 95), meeting("next", 110)];
+        assert_eq!(
+            matched(&meetings, 100 * MINUTE, None).as_deref(),
+            Some("now")
+        );
+        // Two in progress at once are still ambiguous.
+        let meetings = [
+            meeting("now-a", 95),
+            meeting("now-b", 95),
+            meeting("next", 110),
+        ];
+        assert_eq!(matched(&meetings, 100 * MINUTE, None), None);
+    }
+
+    #[test]
+    fn excluded_calendars_never_match_a_call() {
+        let mut personal = event("Personal sync");
+        personal.calendar = "personal".into();
+        personal.url = Some("https://zoom.us/j/81234567890".into());
+        let included = meetings(&[personal], |calendar| calendar != "personal");
+        assert!(included.is_empty());
+        assert_eq!(
+            matched(&included, 101 * MINUTE, Some(CallProvider::Zoom)),
+            None
+        );
     }
 }

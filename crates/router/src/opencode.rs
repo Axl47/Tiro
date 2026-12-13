@@ -70,17 +70,15 @@ pub struct OpenCodeSessionTime {
 }
 
 fn executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        path.is_file()
+            && fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        path.is_file()
     }
 }
 
@@ -102,15 +100,35 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// The Mac whose OpenCode server holds Kit's sessions when it isn't this one: an SSH host from
-/// the host's [`RouterConfig::agent_host`](crate::RouterConfig).
+/// The SSH host whose OpenCode server holds sessions when it isn't this computer:
+/// `HEX_AGENT_HOST` (or silent fallback `SCRAWL_AGENT_HOST`) in live runs, else
+/// [`RouterConfig::agent_host`](crate::RouterConfig).
 pub fn agent_host() -> Option<String> {
+    #[cfg(not(test))]
+    if crate::env::get().live
+        && let Some(host) = crate::config::env_agent_host()
+    {
+        return Some(host);
+    }
     crate::env::get().config.agent_host().map(str::to_owned)
+}
+
+fn configured_agent_opencode() -> Option<String> {
+    #[cfg(not(test))]
+    if crate::env::get().live
+        && let Some(opencode) = crate::config::env_agent_opencode()
+    {
+        return Some(opencode);
+    }
+    crate::env::get()
+        .config
+        .configured_agent_opencode()
+        .map(str::to_owned)
 }
 
 /// The `opencode` command to run on the agent host (`agentOpencode`, default `opencode`).
 fn agent_opencode() -> String {
-    crate::env::get().config.agent_opencode().to_owned()
+    configured_agent_opencode().unwrap_or_else(|| "opencode".to_owned())
 }
 
 pub fn shell_quote(text: &str) -> String {
@@ -139,6 +157,11 @@ pub fn ssh(host: &str) -> Command {
         return command;
     }
     let mut command = Command::new(system_tool("ssh"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
     remote::reuse_connection(&mut command);
     command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host]);
     command
@@ -156,12 +179,22 @@ pub const HEAVY_MEDIA: [&str; 5] = [
 pub const MEDIA_PENDING: &str = ".media-pending";
 /// Present in a bundle on this Mac while its heavy media is being copied to the agent host.
 pub const MEDIA_SENDING: &str = ".media-sending";
+/// A capture's light zip copy (Labs › Copy a capture as one file) sits inside the
+/// bundle beside its other files: `<bundle folder name>.slim.zip`.
+pub const SLIM_ZIP_SUFFIX: &str = ".slim.zip";
+/// The name that copy is written under, before its rename.
+pub const SLIM_ZIP_TEMP_SUFFIX: &str = ".slim.zip.tmp";
 
 /// A tar of everything in bundle `name` but its heavy media and this Mac's own markers, to
 /// stdout. The recording's `capture.json` goes with it: it describes `recording.mp4`, which
 /// follows.
 fn light_files_tar(parent: &Path, name: &std::ffi::OsStr) -> Command {
     let mut tar = Command::new(system_tool("tar"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        tar.creation_flags(0x0800_0000);
+    }
     tar.arg("-C")
         .arg(parent)
         .args([
@@ -174,6 +207,13 @@ fn light_files_tar(parent: &Path, name: &std::ffi::OsStr) -> Command {
             // Retries belong to this Mac; a copied marker would only sit there.
             "--exclude=*/.deliver.json",
             "--exclude=*/.deliver.json.tmp",
+            "--exclude=*/..deliver.json.*.tmp",
+            "--exclude=*/.hex-annotate-v1",
+            "--exclude=*/.annotation.json.*.tmp",
+            "--exclude=*/audio.wav.partial",
+            // A light copy is this Mac's own attachment, not part of the capture.
+            "--exclude=*.slim.zip",
+            "--exclude=*.slim.zip.tmp",
         ])
         .arg("-cf")
         .arg("-")
@@ -208,13 +248,19 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
     } else {
         format!(" && touch {bundle_q}/{MEDIA_PENDING}")
     };
-    let output = ssh(host)
-        .arg(format!(
-            "mkdir -p {parent_q} && tar -C {parent_q} -xf -{mark_pending}"
-        ))
-        .stdin(tar.stdout.take().context("No tar output")?)
-        .output()
-        .context("Could not start ssh")?;
+    let mut ssh_cmd = ssh(host);
+    ssh_cmd.arg(format!(
+        "mkdir -p {parent_q} && tar -C {parent_q} -xf -{mark_pending}"
+    ));
+    let tar_out = tar.stdout.take().context("No tar output")?;
+    let output = match remote::bounded_stream(&mut ssh_cmd, tar_out, SYNC_LIGHT_TIMEOUT) {
+        Ok(output) => output,
+        Err(err) => {
+            let _ = tar.kill();
+            let _ = tar.wait();
+            return Err(err);
+        }
+    };
     let _ = tar.wait();
     ensure!(
         output.status.success(),
@@ -243,7 +289,13 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
         let _ = fs::write(&sending, host);
         crate::env::spawn(move || {
             let _done = RemoveOnDrop(sending);
-            let Ok(mut bg_tar) = Command::new(system_tool("tar"))
+            let mut bg_tar_cmd = Command::new(system_tool("tar"));
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                bg_tar_cmd.creation_flags(0x0800_0000);
+            }
+            let Ok(mut bg_tar) = bg_tar_cmd
                 .arg("-C")
                 .arg(&parent_owned)
                 .arg("-cf")
@@ -256,12 +308,11 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
                 return;
             };
             if let Some(stdout) = bg_tar.stdout.take() {
-                let _ = ssh(&host_owned)
-                    .arg(remote)
-                    .stdin(stdout)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let mut ssh_cmd = ssh(&host_owned);
+                ssh_cmd.arg(remote);
+                if remote::bounded_stream(&mut ssh_cmd, stdout, SYNC_HEAVY_TIMEOUT).is_err() {
+                    let _ = bg_tar.kill();
+                }
             }
             let _ = bg_tar.wait();
         });
@@ -291,18 +342,14 @@ fn opencode_api_within(
 ) -> Result<Vec<u8>> {
     let Some(host) = agent_host() else {
         let body = data.map(serde_json::to_vec).transpose()?;
-        let (address, password) = local_server();
-        return http_request(
-            address,
-            password.as_deref(),
-            &method.to_ascii_uppercase(),
-            path,
-            body.as_deref(),
-            timeout,
-        );
+        return local_request(&method.to_ascii_uppercase(), path, body.as_deref(), timeout);
     };
+    let payload = data.map(serde_json::to_vec).transpose()?;
+    let large_payload = payload
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > 32 * 1024);
     let started = std::time::Instant::now();
-    if crate::env::get().config.agent_opencode.is_none() {
+    if configured_agent_opencode().is_none() || large_payload {
         match remote::request(&host, method, path, data, timeout) {
             Err(error) if error.is::<remote::MissingClient>() => {}
             result => return result,
@@ -310,24 +357,24 @@ fn opencode_api_within(
     }
     let timeout = timeout.saturating_sub(started.elapsed());
     ensure!(!timeout.is_zero(), "Agent host request timed out");
-    let command = {
-        let mut remote = format!(
-            "PATH=\"$HOME/bin:$HOME/.opencode/bin:/opt/homebrew/bin:$PATH\" {} api {} {}",
+    let mut command = ssh(&host);
+    let remote = if payload.is_some() {
+        format!(
+            "PATH=\"$HOME/bin:$HOME/.opencode/bin:/opt/homebrew/bin:$PATH\"; body=$(cat); exec {} api {} {} --data \"$body\"",
             agent_opencode(),
             shell_quote(method),
             shell_quote(path)
-        );
-        if let Some(data) = data {
-            remote.push_str(&format!(
-                " --data {}",
-                shell_quote(&serde_json::to_string(data)?)
-            ));
-        }
-        let mut command = ssh(&host);
-        command.arg(remote);
-        command
+        )
+    } else {
+        format!(
+            "PATH=\"$HOME/bin:$HOME/.opencode/bin:/opt/homebrew/bin:$PATH\" exec {} api {} {}",
+            agent_opencode(),
+            shell_quote(method),
+            shell_quote(path)
+        )
     };
-    let output = bounded_output(command, timeout)?;
+    command.arg(remote);
+    let output = remote::bounded_input(&mut command, payload, timeout)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let message = format!("OpenCode API failed: {}", stderr.trim());
@@ -347,11 +394,11 @@ fn opencode_api_within(
 
 /// How long a request to the local service may take (a prompt with inline images included).
 const SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const SYNC_LIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SYNC_HEAVY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// How much of the agent host's `opencode api` stderr is kept; the rest is read and dropped.
 const CLI_STDERR_LIMIT: u64 = 64 * 1024;
-
-use remote::bounded_output;
 pub(crate) mod remote;
 #[cfg(all(test, unix))]
 mod remote_fixture;
@@ -487,6 +534,40 @@ fn local_server() -> (std::net::SocketAddr, Option<String>) {
     resolve_server(&files, env_password.as_deref())
 }
 
+/// One HTTP request to the local OpenCode service: the host's transport when it has one
+/// (Windows: a service in WSL), else this machine's registration. A non-2xx answer is an
+/// [`HttpStatus`] error either way.
+fn local_request(
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    let transport = crate::env::get().opencode.clone();
+    local_request_with(transport.as_deref(), method, path, body, timeout, || {
+        let (address, password) = local_server();
+        http_request(address, password.as_deref(), method, path, body, timeout)
+    })
+}
+
+/// [`local_request`] with the host's transport and the fallback given, so a test can prove
+/// which one answered without a registration file.
+fn local_request_with(
+    transport: Option<&dyn crate::env::OpenCode>,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: std::time::Duration,
+    local: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if let Some(transport) = transport
+        && let Some(answer) = transport.request(method, path, body, timeout)
+    {
+        return answer.and_then(|reply| answered(reply.status, reply.body));
+    }
+    local()
+}
+
 fn base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -503,6 +584,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
 fn http_get(
     address: std::net::SocketAddr,
     password: Option<&str>,
@@ -528,6 +610,20 @@ impl std::error::Error for HttpStatus {}
 /// The status of a failed request, when the server answered.
 pub fn http_status(err: &anyhow::Error) -> Option<u16> {
     err.downcast_ref::<HttpStatus>().map(|s| s.0)
+}
+
+/// A response's body, or the [`HttpStatus`] error a non-2xx answer is, with what OpenCode
+/// said attached. The router's own requests and a host transport's both end here, so a refusal
+/// reads the same whichever answered.
+fn answered(status: u16, body: Vec<u8>) -> Result<Vec<u8>> {
+    if !(200..300).contains(&status) {
+        let err = anyhow::Error::new(HttpStatus(status));
+        return Err(match said(&body) {
+            Some(said) => err.context(said),
+            None => err,
+        });
+    }
+    Ok(body)
 }
 
 fn http_request(
@@ -600,14 +696,7 @@ fn http_request(
     {
         ensure!(body.len() == length, "Incomplete OpenCode HTTP response");
     }
-    if !(200..300).contains(&status) {
-        let err = anyhow::Error::new(HttpStatus(status));
-        return Err(match said(&body) {
-            Some(said) => err.context(said),
-            None => err,
-        });
-    }
-    Ok(body)
+    answered(status, body)
 }
 
 /// What OpenCode said in a refusal (`{"message": …}`, or its text), as `OpenCode said: …`.
@@ -651,15 +740,7 @@ pub fn api_within(
         return opencode_api_within(&method.to_ascii_lowercase(), path, data, timeout);
     }
     let body = data.map(serde_json::to_vec).transpose()?;
-    let (address, password) = local_server();
-    http_request(
-        address,
-        password.as_deref(),
-        method,
-        path,
-        body.as_deref(),
-        timeout,
-    )
+    local_request(method, path, body.as_deref(), timeout)
 }
 
 /// [`api_get`] for routing: talks HTTP directly to the local OpenCode server with a
@@ -668,8 +749,7 @@ pub fn api_get_within(path: &str, timeout: std::time::Duration) -> Result<Vec<u8
     if agent_host().is_some() {
         return opencode_api_within("get", path, None, timeout);
     }
-    let (address, password) = local_server();
-    http_get(address, password.as_deref(), path, timeout)
+    local_request("GET", path, None, timeout)
 }
 
 /// How many pages of root sessions (100 each, newest first) a search reads before giving up.
@@ -750,6 +830,12 @@ pub fn normalize_slug(text: &str) -> String {
 /// else the `destination` a Mac capture of a dev site was routed to (`scrawl.json`).
 /// `context.session` only names the session that was on screen, and never chooses a destination.
 pub fn recorded_destination(bundle_dir: &Path) -> Option<String> {
+    if crate::bundle::manifest_name(bundle_dir) == Some(crate::bundle::MANIFEST) {
+        return crate::bundle::read_manifest(bundle_dir)
+            .ok()?
+            .destination
+            .map(|d| d.session);
+    }
     let read = |name: &str| -> Option<serde_json::Value> {
         serde_json::from_slice(&fs::read(bundle_dir.join(name)).ok()?).ok()
     };
@@ -912,7 +998,7 @@ pub fn send_bundle(bundle_dir: &Path, session: &str) -> Result<Posted> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
         "Invalid OpenCode session ID"
     );
-    if let Some(host) = agent_host().filter(|_| crate::env::get().config.agent_opencode.is_some()) {
+    if let Some(host) = agent_host().filter(|_| configured_agent_opencode().is_some()) {
         let started = std::time::Instant::now();
         sync_bundle_to(&host, &directory)?;
         crate::env::log(format!(
@@ -925,35 +1011,49 @@ pub fn send_bundle(bundle_dir: &Path, session: &str) -> Result<Posted> {
     // A capture with no screen (`no_screen`) sends its words alone: its sheet is blank.
     let files = if bundle.keyframes.is_empty() {
         Vec::new()
-    } else if agent_host().is_some() && crate::env::get().config.agent_opencode.is_some() {
+    } else if agent_host().is_some() && configured_agent_opencode().is_some() {
         vec![serde_json::json!({
             "uri": file_uri(&directory.join(&bundle.contact_sheet)),
-            "name": "contact-sheet.png",
-            "description": "Scrawl contact sheet: the capture's keyframes in order",
+            "name": bundle.contact_sheet,
+            "mime": bundle.contact_sheet_mime(),
+            "description": "Hex contact sheet: the capture's keyframes in order",
         })]
     } else {
         inline_contact_sheet(&directory, &bundle)
     };
     let attached = if files.is_empty() {
-        "No images."
+        "No images.".to_owned()
     } else {
-        "Attached: the contact sheet (every keyframe in order). Full-size keyframes are in frames/ and frames-full/ in that folder if you need a closer look."
+        format!(
+            "Attached: {} (every keyframe in order). Keyframes are in frames/ in that folder if you need a closer look.",
+            bundle.contact_sheet
+        )
     };
-    let availability = if agent_host().is_some()
-        && crate::env::get().config.agent_opencode.is_none()
-    {
+    let availability = if agent_host().is_some() && configured_agent_opencode().is_none() {
         " Folder files are copied in the background and may not have arrived yet; the attached image is ready now."
     } else {
         ""
     };
+    // A host that reaches OpenCode another way names the folder as its server sees it
+    // (Windows: `/mnt/<drive>/…` for a service in WSL). SSH sends keep the path as it is.
+    let recorded = if agent_host().is_none() {
+        crate::env::get()
+            .opencode
+            .as_ref()
+            .and_then(|opencode| opencode.directory(&directory))
+            .unwrap_or_else(|| directory.display().to_string())
+    } else {
+        directory.display().to_string()
+    };
+    let summary = header_folder_as(&summary, &directory.display().to_string(), &recorded);
     let text = format!(
         "{}\n\n{attached}{availability}\nRecorded at {}.\nThis capture is {} ms long.",
         summary.trim_end(),
-        directory.display(),
+        recorded,
         bundle.duration_ms,
     );
     let posted = post_prompt(session, serde_json::json!({ "text": text, "files": files }))?;
-    if let Some(host) = agent_host().filter(|_| crate::env::get().config.agent_opencode.is_none()) {
+    if let Some(host) = agent_host().filter(|_| configured_agent_opencode().is_none()) {
         crate::env::spawn(move || {
             let started = std::time::Instant::now();
             let result = sync_bundle_to(&host, &directory);
@@ -965,6 +1065,24 @@ pub fn send_bundle(bundle_dir: &Path, session: &str) -> Result<Posted> {
         });
     }
     Ok(posted)
+}
+
+/// `summary` with its `[hex-annotate … · <folder>]` header naming `seen` instead of `host`,
+/// so an agent reads the same openable folder in the header and the "Recorded at" line. A
+/// summary whose first line isn't that header passes through unchanged.
+pub fn header_folder_as(summary: &str, host: &str, seen: &str) -> String {
+    if host == seen {
+        return summary.to_owned();
+    }
+    let (first, rest) = summary.split_once('\n').unwrap_or((summary, ""));
+    let tail = format!(" · {host}]");
+    match first.strip_suffix(tail.as_str()) {
+        Some(head) if head.starts_with("[hex-annotate ") => {
+            let newline = if summary.contains('\n') { "\n" } else { "" };
+            format!("{head} · {seen}]{newline}{rest}")
+        }
+        _ => summary.to_owned(),
+    }
 }
 
 /// A `file://` URL for an absolute path, percent-encoding everything but unreserved
@@ -1000,9 +1118,9 @@ const MAX_INLINE_BYTES: usize = 12 << 20;
 /// The contact sheet as a `data:` URL, so an OpenCode server on another machine gets the
 /// picture without the bundle's folder. Unreadable or oversized, it is left out.
 fn inline_contact_sheet(directory: &Path, bundle: &ScrawlBundle) -> Vec<serde_json::Value> {
-    if bundle.contact_sheet.is_empty() {
+    let Some(mime) = bundle.contact_sheet_mime() else {
         return Vec::new();
-    }
+    };
     let Ok(bytes) = fs::read(directory.join(&bundle.contact_sheet)) else {
         return Vec::new();
     };
@@ -1011,9 +1129,10 @@ fn inline_contact_sheet(directory: &Path, bundle: &ScrawlBundle) -> Vec<serde_js
         return Vec::new();
     }
     vec![serde_json::json!({
-        "uri": format!("data:image/png;base64,{encoded}"),
-        "name": "contact-sheet.png",
-        "description": "Scrawl contact sheet: the capture's keyframes in order",
+        "uri": format!("data:{mime};base64,{encoded}"),
+        "name": bundle.contact_sheet,
+        "mime": mime,
+        "description": "Hex contact sheet: the capture's keyframes in order",
     })]
 }
 
@@ -1158,6 +1277,8 @@ mod light_files {
             "frames-full/0001.png",
             ".deliver.json",
             ".media-sending",
+            "a.scrawl.slim.zip",
+            "a.scrawl.slim.zip.tmp",
         ] {
             std::fs::write(bundle.join(file), b"x").unwrap();
         }
@@ -1289,7 +1410,7 @@ mod session_lookup {
         };
         assert_eq!(wildcard.address(), Some("127.0.0.1:4096".parse().unwrap()));
         assert_eq!(addr("https://10.0.0.2").as_deref(), Some("10.0.0.2:443"));
-        assert_eq!(addr("http://studio.example.ts.net:4096"), None);
+        assert_eq!(addr("http://devbox.example.ts.net:4096"), None);
         assert_eq!(addr("nonsense"), None);
     }
 
@@ -1490,7 +1611,7 @@ mod session_lookup {
     fn agent_host_output_is_bounded() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "head -c 200000 /dev/zero >&2; printf ok; exit 3"]);
-        let output = bounded_output(command, std::time::Duration::from_secs(2)).unwrap();
+        let output = remote::bounded_output(command, std::time::Duration::from_secs(2)).unwrap();
         assert_eq!(output.stdout, b"ok");
         assert_eq!(output.stderr.len() as u64, CLI_STDERR_LIMIT);
         assert_eq!(output.status.code(), Some(3));
@@ -1572,5 +1693,232 @@ mod session_lookup {
             resolve_opencode_session_with(get, None, Some("Nothing"), None).unwrap()
         });
         assert_eq!(result.0, "ses_00000");
+    }
+}
+
+#[cfg(test)]
+mod host_transport {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::env::{self, Env, OpenCode, Reply};
+
+    type Seen = Vec<(String, String, Option<Vec<u8>>)>;
+
+    #[test]
+    fn header_folder_is_renamed_only_in_the_header() {
+        let host = r"C:\Users\u\captures\a.hexannotation";
+        let seen = "/mnt/c/Users/u/captures/a.hexannotation";
+        let summary = format!("[hex-annotate 0:09 · App · {host}]\n- #1 (0:01) “see {host}”\n");
+        assert_eq!(
+            header_folder_as(&summary, host, seen),
+            format!("[hex-annotate 0:09 · App · {seen}]\n- #1 (0:01) “see {host}”\n")
+        );
+        assert_eq!(header_folder_as(&summary, host, host), summary);
+        let other = format!("Some notes · {host}]\n");
+        assert_eq!(header_folder_as(&other, host, seen), other);
+    }
+
+    /// The real host's summary header names the capture folder on this machine.
+    fn summary_with_windows_path(_bundle: &ScrawlBundle, directory: &Path) -> String {
+        format!("[hex-annotate · captured · {}]", directory.display())
+    }
+
+    /// A host transport whose answer and directory mapping a test sets.
+    struct Fake {
+        reply: Option<(u16, &'static str)>,
+        directory: Option<String>,
+        seen: Mutex<Seen>,
+    }
+
+    impl Fake {
+        fn new(reply: Option<(u16, &'static str)>, directory: Option<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                reply,
+                directory: directory.map(str::to_owned),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn seen(&self) -> Seen {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl OpenCode for Fake {
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&[u8]>,
+            _timeout: Duration,
+        ) -> Option<anyhow::Result<Reply>> {
+            self.seen.lock().unwrap().push((
+                method.to_owned(),
+                path.to_owned(),
+                body.map(<[u8]>::to_vec),
+            ));
+            self.reply.as_ref().map(|(status, body)| {
+                Ok(Reply {
+                    status: *status,
+                    body: body.as_bytes().to_vec(),
+                })
+            })
+        }
+
+        fn directory(&self, _host: &Path) -> Option<String> {
+            self.directory.clone()
+        }
+    }
+
+    #[test]
+    fn local_requests_ask_the_hosts_opencode_first() {
+        let hook = Fake::new(Some((200, r#"{"data":{"id":"msg_fixture"}}"#)), None);
+        let _entered = env::enter(Arc::new(Env {
+            opencode: Some(hook.clone()),
+            ..Default::default()
+        }));
+        let body = api_within(
+            "POST",
+            "/api/session/ses_a/prompt",
+            Some(&serde_json::json!({ "text": "hi" })),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(body, br#"{"data":{"id":"msg_fixture"}}"#);
+        assert_eq!(
+            api_get_within("/api/session/active", Duration::from_secs(1)).unwrap(),
+            br#"{"data":{"id":"msg_fixture"}}"#
+        );
+        let seen = hook.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "POST");
+        assert_eq!(seen[0].1, "/api/session/ses_a/prompt");
+        assert_eq!(seen[0].2.as_deref(), Some(br#"{"text":"hi"}"#.as_slice()));
+        assert_eq!(seen[1].0, "GET");
+    }
+
+    #[test]
+    fn a_local_request_falls_back_when_the_host_has_no_opinion() {
+        let hook = Fake::new(None, None);
+        let mut fell_back = false;
+        let body = local_request_with(
+            Some(&*hook),
+            "GET",
+            "/api/session",
+            None,
+            Duration::from_secs(1),
+            || {
+                fell_back = true;
+                Ok(b"local".to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(body, b"local");
+        assert!(fell_back);
+        assert_eq!(hook.seen().len(), 1, "the host was still asked");
+        assert_eq!(
+            local_request_with(None, "GET", "/api/x", None, Duration::from_secs(1), || Ok(
+                b"own".to_vec()
+            ))
+            .unwrap(),
+            b"own"
+        );
+    }
+
+    #[test]
+    fn a_hosts_refusal_keeps_its_http_status_and_what_opencode_said() {
+        for (status, body, said) in [
+            (
+                404,
+                r#"{"message":"Session not found"}"#,
+                "OpenCode said: Session not found",
+            ),
+            (500, "", "OpenCode API failed: HTTP 500"),
+        ] {
+            let hook = Fake::new(Some((status, body)), None);
+            let err = local_request_with(
+                Some(&*hook),
+                "GET",
+                "/api/session/ses_x",
+                None,
+                Duration::from_secs(1),
+                || panic!("the local path was used"),
+            )
+            .unwrap_err();
+            assert_eq!(http_status(&err), Some(status));
+            assert!(format!("{err:#}").contains(said), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_sent_prompt_names_the_folder_as_the_hosts_server_sees_it() {
+        let root =
+            std::env::temp_dir().join(format!("scrawl-host-{}", crate::util::make_bundle_id()));
+        let bundle = root.join("fixture.scrawl");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("scrawl.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "id": "fixture", "createdAtMs": 0, "durationMs": 1500,
+                "target": {"mode": "window", "displayId": 0,
+                    "frame": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0, "scale": 1.0}},
+                "transcript": {"source": "test", "text": "hello", "segments": []},
+                "strokes": [], "marks": [], "events": [], "keyframes": [], "contactSheet": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let canonical = bundle.canonicalize().unwrap().display().to_string();
+
+        for mapped in [Some("/mnt/c/captures/fixture.scrawl"), None] {
+            let hook = Fake::new(Some((200, r#"{"data":{"id":"msg_fixture"}}"#)), mapped);
+            let _entered = env::enter(Arc::new(Env {
+                opencode: Some(hook.clone()),
+                summary: Some(summary_with_windows_path),
+                ..Default::default()
+            }));
+            let posted = send_bundle(&bundle, "ses_fixture").unwrap();
+            assert_eq!(posted.message_id.as_deref(), Some("msg_fixture"));
+            let seen = hook.seen();
+            let prompt = seen
+                .iter()
+                .find(|(method, path, _)| method == "POST" && path.ends_with("/prompt"))
+                .expect("a prompt was sent");
+            let sent: serde_json::Value =
+                serde_json::from_slice(prompt.2.as_deref().unwrap()).unwrap();
+            let text = sent["text"].as_str().unwrap();
+            let expected = mapped.unwrap_or(&canonical);
+            assert!(text.contains(expected), "{text}");
+            assert!(
+                text.starts_with(&format!("[hex-annotate · captured · {expected}]")),
+                "the summary header names the folder as the server sees it: {text}"
+            );
+            if mapped.is_some() {
+                assert!(!text.contains(&canonical), "{text}");
+            }
+        }
+        std::fs::write(bundle.join("contact-sheet.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let mut with_sheet: ScrawlBundle =
+            serde_json::from_slice(&std::fs::read(bundle.join("scrawl.json")).unwrap()).unwrap();
+        for (name, mime) in [
+            ("contact-sheet.png", "image/png"),
+            ("contact-sheet.webp", "image/webp"),
+        ] {
+            std::fs::write(bundle.join(name), b"image fixture").unwrap();
+            with_sheet.contact_sheet = name.into();
+            let files = inline_contact_sheet(&bundle, &with_sheet);
+            assert_eq!(files[0]["name"], name);
+            assert_eq!(files[0]["mime"], mime);
+            assert!(
+                files[0]["uri"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("data:{mime};base64,"))
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

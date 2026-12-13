@@ -13,50 +13,42 @@ pub(super) fn permission_done(need: CaptureNeed, grant: Grant) -> Done {
 pub(super) fn permission_lines(need: CaptureNeed, grant: Grant) -> Done {
     let name = tr(need.name());
     let why = match need {
-        CaptureNeed::ScreenRecording => tr("to see your screen"),
-        CaptureNeed::Microphone => tr("to hear you"),
-        CaptureNeed::Accessibility => tr("to follow your clicks"),
+        CaptureNeed::ScreenRecording => None,
+        CaptureNeed::Microphone => Some(tr("to hear you")),
+        CaptureNeed::Accessibility => Some(tr("to follow your clicks")),
     };
     match grant {
         Grant::Off => Done {
-            why: Some(why.into()),
+            why: why.map(Into::into),
             ask: Some(tr("Allow").into()),
+            ask_button: true,
             ..Done::plain(Lead::Warning, tr_fill("Hex needs {}", name))
         },
         Grant::Asked => Done {
             why: Some(tr("turn Hex on in System Settings").into()),
             ask: Some(tr("Allow").into()),
+            ask_button: true,
             ..Done::plain(Lead::Warning, tr_fill("Hex needs {}", name))
         },
         Grant::Restart => Done {
-            why: Some(tr("turns on when Hex restarts").into()),
+            why: Some(tr("restart Hex to start annotating").into()),
             ask: Some(tr("Restart Hex").into()),
-            ..Done::plain(Lead::Warning, tr_fill("{} is on", name))
+            ask_button: true,
+            ..Done::plain(Lead::Warning, tr_fill("{} allowed", name))
         },
         Grant::Ready => Done {
-            ask: Some(tr("Capture").into()),
+            ask: Some(tr("Annotate").into()),
             ask_keys: true,
             ..Done::plain(Lead::Check, tr_fill("{} is on", name))
         },
     }
 }
 
-/// A closed list that still waits for a pick: a guess, or one offered
-/// again after an Undo; a rule's was sent, as was one too late to take
-/// back, and an unreachable one lists nothing.
-pub(super) fn waits(routed: Routed) -> Option<Routed> {
-    let (suggested, recent) = sections(&routed.route);
-    (!matches!(routed.route, Route::Rule { .. })
-        && routed.already_with.is_none()
-        && !(suggested.is_empty() && recent.is_empty()))
-    .then_some(Routed {
-        open: None,
-        ..routed
-    })
-}
-
 pub(super) fn hold_until(phase: &Phase) -> Option<f64> {
     match phase {
+        // The `Always…` configurator keeps the capsule up while Kit picks
+        // its rule's scope, whether or not the pointer is on it.
+        Phase::Routed(routed) if routed.always.is_some() => None,
         Phase::Routed(r)
             if !r.delivered
                 && !r.taken_back
@@ -68,6 +60,8 @@ pub(super) fn hold_until(phase: &Phase) -> Option<f64> {
         Phase::Queued { at, .. } | Phase::TooLate { at, .. } => {
             Some(at + tuning::get().brief_hold_s)
         }
+        // Pause dismiss while the inline `Always…` configurator is open.
+        Phase::Sent(sent) if sent.always.is_some() => None,
         // A send leaves once its Undo window ends (a send with none, and
         // a queued one, after the brief hold).
         Phase::Sent(sent) if sent.undoable => Some(sent.at + undo_s()),
@@ -96,16 +90,7 @@ pub(super) fn hold_until(phase: &Phase) -> Option<f64> {
             taken_back,
             ..
         }) if open.as_ref().is_none_or(|open| !open.typing && !taken_back) => {
-            // The menu-bar flow's hint is brief: the capture waits in the
-            // menu bar.
-            let hint = open.is_some() && tuning::get().flow == CapsuleFlow::MenuBar;
-            Some(
-                at + if hint {
-                    MENU_HINT_S
-                } else {
-                    tuning::get().done_hold_s
-                },
-            )
+            Some(at + tuning::get().done_hold_s)
         }
         Phase::Kept { at } | Phase::TakenBack { at } | Phase::Failed { at, .. } => {
             Some(at + tuning::get().brief_hold_s)
@@ -121,21 +106,94 @@ pub(super) fn hold_until(phase: &Phase) -> Option<f64> {
     }
 }
 
-/// Backspace in the search: deletes the selection, else the character
-/// before the caret. Keys come through Hex's tap, not Rune's key events.
-pub(super) fn backspace(edit: &mut TextEdit) {
-    let (start, end) = edit.range();
-    let back = edit.text[..start].chars().last().map_or(0, char::len_utf8);
-    if start == end {
-        edit.set_selection(start - back, start);
+/// Applies an editing key from Hex's tap or hook to `edit` through Rune's
+/// `TextEdit::key`, returning true when `edit.text` changed.
+pub(super) fn apply_edit(edit: &mut TextEdit, key: crate::capture_host::EditKey) -> bool {
+    use crate::capture_host::{EditKey, TextStep};
+    use rune::{Key, KeyEvent, Mods};
+
+    let mods = |step: TextStep, shift: bool| Mods {
+        shift,
+        alt: step == TextStep::Word,
+        cmd: step == TextStep::Line,
+        ..Default::default()
+    };
+    let ev = match key {
+        EditKey::Backspace(step) => KeyEvent {
+            key: Key::Backspace,
+            mods: mods(step, false),
+        },
+        EditKey::Delete(step) => KeyEvent {
+            key: Key::Delete,
+            mods: mods(step, false),
+        },
+        EditKey::Left { step, shift } => KeyEvent {
+            key: Key::Left,
+            mods: mods(step, shift),
+        },
+        EditKey::Right { step, shift } => KeyEvent {
+            key: Key::Right,
+            mods: mods(step, shift),
+        },
+        EditKey::Home { shift } => KeyEvent {
+            key: Key::Home,
+            mods: Mods {
+                shift,
+                ..Default::default()
+            },
+        },
+        EditKey::End { shift } => KeyEvent {
+            key: Key::End,
+            mods: Mods {
+                shift,
+                ..Default::default()
+            },
+        },
+        EditKey::SelectAll => KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        },
+    };
+    let before = edit.text.clone();
+    edit.set_single_line(true);
+    edit.focused = true;
+    edit.key(&ev, None);
+    edit.text != before
+}
+
+impl Flow {
+    /// The open search field's editor, when the search is up.
+    pub(crate) fn search_edit(&self) -> Option<&TextEdit> {
+        match &self.phase {
+            Phase::Routed(Routed {
+                open: Some(open), ..
+            }) if open.typing => Some(&open.query),
+            _ => None,
+        }
     }
-    edit.insert("");
+
+    /// Mutable access to the open search field's editor for Rune's `.on_edit`.
+    pub(crate) fn search_edit_mut(&mut self) -> Option<&mut TextEdit> {
+        match &mut self.phase {
+            Phase::Routed(Routed {
+                open: Some(open), ..
+            }) if open.typing => Some(&mut open.query),
+            _ => None,
+        }
+    }
 }
 
 /// The list for `route`: its suggestions, then the newest sessions, and
 /// searching, every session with each word of the query in its title,
 /// folder, or id, those with every word in the title first.
 pub(super) fn list(route: &Route, open: &Open) -> List {
+    list_for(route, open, false)
+}
+
+pub(super) fn list_for(route: &Route, open: &Open, queued: bool) -> List {
     let (suggested, recent) = sections(route);
     let site = match route {
         Route::Guess { site, .. } | Route::Rule { site, .. } => site.clone(),
@@ -143,8 +201,18 @@ pub(super) fn list(route: &Route, open: &Open) -> List {
     };
     let always = site.map(|site| (site, open.shift));
     let every = || suggested.iter().chain(recent);
+    // Suggestions first, then recent sessions, each in its own section.
+    let (mut rows, rest): (Vec<_>, Vec<_>) = matching(every(), &open.query.text)
+        .into_iter()
+        .partition(|row| suggested.iter().any(|s| s.name == row.name));
+    let suggested_rows = rows.len();
+    rows.extend(rest);
+    let target = open
+        .pointed
+        .or((open.typing || open.arrows).then_some(open.selected))
+        .filter(|row| *row < rows.len());
     let mut list = List {
-        rows: matching(every(), &open.query.text),
+        rows,
         title: if open.typing {
             tr("All sessions")
         } else {
@@ -158,6 +226,7 @@ pub(super) fn list(route: &Route, open: &Open) -> List {
             0
         },
         selected: open.selected,
+        target,
         footer: if open.typing {
             Footer::Search {
                 remember: always.is_some(),
@@ -166,10 +235,13 @@ pub(super) fn list(route: &Route, open: &Open) -> List {
             Footer::Suggesting
         },
         always,
+        queued,
+        suggested: suggested_rows,
+        arrows: open.arrows && !open.typing,
     };
-    // Shift down, the highlighted row is where the rule would send it.
+    // Shift down, the target row is where the rule would send it.
     if list.always.as_ref().is_some_and(|(_, shift)| *shift)
-        && let Some(row) = list.rows.get_mut(list.selected)
+        && let Some(row) = list.target.and_then(|row| list.rows.get_mut(row))
     {
         row.why = tr("always").into();
     }
@@ -235,6 +307,7 @@ pub(super) fn send(
     row: Option<usize>,
     always: bool,
     now: f64,
+    rule_match: Option<RuleMatch>,
     actions: &mut Vec<Action>,
 ) -> Phase {
     let Some(open) = &routed.open else {
@@ -266,6 +339,34 @@ pub(super) fn send(
         site.is_some(),
         now,
         Some(routed.route.clone()),
+        rule_match,
+    ))
+}
+
+/// Immediate one-click send from the `[→ ACME  ⌄]` split chip to the top
+/// suggested session.
+pub(super) fn quick_send(
+    routed: Routed,
+    now: f64,
+    rule_match: Option<RuleMatch>,
+    actions: &mut Vec<Action>,
+) -> Phase {
+    let Route::Guess { suggested, .. } = &routed.route else {
+        return Phase::Routed(routed);
+    };
+    let Some(dest) = suggested.first().cloned() else {
+        return Phase::Routed(routed);
+    };
+    actions.push(Action::Send {
+        to: dest.session.clone(),
+        always: None,
+    });
+    Phase::Sent(Sent::picked(
+        &dest,
+        false,
+        now,
+        Some(routed.route),
+        rule_match,
     ))
 }
 
@@ -339,6 +440,10 @@ pub(super) fn offered_again(route: Route, from: &Dest, too_late: bool, now: f64)
         already_with: too_late.then(|| from.name.clone()),
         taken_from: Some(from.clone()),
         delivered: false,
+        sending: false,
+        queued: false,
+        always: None,
+        rule_saved: false,
     })
 }
 
@@ -368,12 +473,24 @@ pub(super) fn lone_back(from: &Dest, now: f64) -> Routed {
         already_with: None,
         taken_from: Some(from.clone()),
         delivered: false,
+        sending: false,
+        queued: false,
+        always: None,
+        rule_saved: false,
     }
 }
 
-pub(super) fn routed_done(routed: &Routed, now: f64) -> Done {
-    let undo = now - routed.at < undo_s();
-    let countdown = undo.then(|| routed.at + undo_s());
+pub(super) fn routed_done(routed: &Routed, rule_match: Option<&RuleMatch>, now: f64) -> Done {
+    // Before it goes, a rule's ring counts the router's hold; once the
+    // router acknowledges the send, Undo keeps a full undo_s() window of its
+    // own (the router took `routed.at` then).
+    let going = routed.delivered || routed.sending;
+    let window = if routed.delivered {
+        undo_s()
+    } else {
+        send_hold_s()
+    };
+    let countdown = (!going && now - routed.at < window).then_some(routed.at + window);
     let base = match &routed.route {
         // Sent nowhere, it waits for a pick: a click on Send to… reopens the list.
         _ if routed.taken_back => Done {
@@ -387,40 +504,94 @@ pub(super) fn routed_done(routed: &Routed, now: f64) -> Done {
                 },
             )
         },
-        Route::Rule { to, .. } => Done {
-            undo: undo || !routed.delivered,
-            countdown,
-            ..Done::plain(
-                Lead::Check,
-                if routed.delivered {
-                    sent_to(&to.name)
+        Route::Rule { to, by, .. } => {
+            let open = routed.always.is_some();
+            Done {
+                strong_text: true,
+                // Never the model's name in the capsule: a confident pick
+                // reads "Smart", a rule "Rule". Saved from the configurator,
+                // it says that instead.
+                why: if routed.rule_saved {
+                    Some(tr("Rule saved").into())
                 } else {
-                    tr_fill("Sending to {}", &short(&to.name))
+                    (!routed.delivered).then(|| {
+                        match by {
+                            AutoSendBy::Rule | AutoSendBy::LastPick => tr(by.label()),
+                            AutoSendBy::Jev => tr("Smart"),
+                        }
+                        .into()
+                    })
                 },
-            )
-        },
+                // Jev or the last pick chose it, not a rule: `Always…` turns
+                // the pick into one, as it does after a manual send. With no
+                // scope to match (a bare `localhost`, an unbundled build)
+                // there is no rule to save, so it never shows.
+                always_button: (rule_match.is_some()
+                    && !routed.rule_saved
+                    && matches!(by, AutoSendBy::Jev | AutoSendBy::LastPick))
+                .then_some(open),
+                always_popover: routed.always.clone(),
+                // Undo stays up while the router is posting (a click still
+                // stops the send), and for a full undo_s() once it went.
+                undo: open || !routed.delivered || now - routed.at < window,
+                // Open, the configurator holds the send: the ring stands
+                // still, as a pick's does. Mid-flight there is nothing left
+                // to count.
+                countdown: (!open && !routed.sending && now - routed.at < window)
+                    .then_some(routed.at + window),
+                window,
+                ..Done::plain(
+                    Lead::Check,
+                    if routed.delivered {
+                        sent_to(&to.name)
+                    } else {
+                        tr_fill("Sending to {}", &short(&to.name))
+                    },
+                )
+            }
+        }
         Route::ResolvingRule { name } => Done {
-            undo: true,
+            strong_text: true,
+            why: Some(tr(AutoSendBy::Rule.label()).into()),
+            undo: !going,
             countdown,
+            window,
             ..Done::plain(Lead::Check, tr_fill("Sending to {}", &short(name)))
         },
-        // The suggestions are the ask (closed, Send to… opens them).
+        // An explicit send can arrive while suggestions are still open.
+        // Its destination isn't part of this suggestions list's selection.
+        _ if routed.delivered => Done {
+            strong_text: true,
+            ..Done::plain(Lead::Check, tr("Sent"))
+        },
+        _ if routed.sending => Done {
+            strong_text: true,
+            ..Done::plain(Lead::Check, tr("Sending…"))
+        },
+        // Saved with a suggestion: compact `Copied  [→ ACME  ⌄]  ✕` split chip
+        // when closed; when the list opens, keep `Copied` + Search/list.
+        Route::Guess { suggested, .. } if !suggested.is_empty() && routed.open.is_none() => Done {
+            split: Some(SplitChip::suggest(short(&suggested[0].name))),
+            ..Done::plain(Lead::Check, tr("Copied"))
+        },
         Route::Guess { .. } => Done {
             ask: Some(tr("Send to…").into()),
-            ..Done::plain(Lead::Check, "")
+            ..Done::plain(Lead::Check, annotation())
         },
-        Route::Nothing { .. } => Done {
-            ask: Some(tr("Send to…").into()),
-            ..Done::plain(Lead::Check, "")
+        Route::Nothing { recent } => Done {
+            ask: (!recent.is_empty()).then(|| tr("Send to…").into()),
+            ..Done::plain(Lead::Check, annotation())
         },
         Route::NoAnswer { .. } => Done {
             why: Some(tr("no suggestions").into()),
             ask: Some(tr("Send to…").into()),
-            ..Done::plain(Lead::Check, copied())
+            ..Done::plain(Lead::Check, annotation())
         },
         // Still copied, so Paste and Inspect stay; there's nothing to list.
+        // Without an explicit send or a rule's send, OpenCode not running is
+        // the normal state for users who don't use OpenCode.
         Route::Unreachable { why } => match plain_reason(why) {
-            Some(why) if why == not_running() => Done::plain(Lead::Warning, not_running()),
+            Some(why) if why == not_running() => Done::plain(Lead::Check, annotation()),
             why => Done {
                 why,
                 ..Done::plain(Lead::Warning, tr("Couldn't reach OpenCode"))
@@ -430,74 +601,52 @@ pub(super) fn routed_done(routed: &Routed, now: f64) -> Done {
     match &routed.open {
         // The suggestions hang under a finished capsule that keeps Paste
         // and Inspect, and its note.
-        Some(open) if !open.typing => offered(base, list(&routed.route, open)),
-        // Searching, the field takes the chips' place.
+        Some(open) if !open.typing => offered(base, list_for(&routed.route, open, routed.queued)),
+        // Searching, the capsule keeps its line (`Copied [→ SEER | ⌄] ✕`)
+        // and the field opens in the list under it.
         Some(open) => Done {
             why: None,
             undo: false,
             countdown: None,
+            split: match &routed.route {
+                Route::Guess { suggested, .. } if !suggested.is_empty() => {
+                    Some(SplitChip::suggest(short(&suggested[0].name)))
+                }
+                _ => None,
+            },
+            text: match &routed.route {
+                Route::Guess { suggested, .. } if !suggested.is_empty() => tr("Copied").into(),
+                _ => base.text.clone(),
+            },
             ask: None,
-            open: Some((*open.query.clone(), list(&routed.route, open))),
+            open: Some((
+                {
+                    let mut query = (*open.query).clone();
+                    query.set_single_line(true);
+                    query.focused = true;
+                    query
+                },
+                list_for(&routed.route, open, routed.queued),
+            )),
             ..base
         },
+        // Undo, `Always…` and Inspect each take the top line's one action
+        // slot: Inspect waits until the send can no longer be taken back.
         None => Done {
-            hand_off: true,
+            inspect: !base.undo && base.always_button.is_none() && base.split.is_none(),
             ..base
         },
     }
 }
 
-/// The suggestions as the flow in use offers them (`capture.capsule_flow`).
+/// The suggestions, offered under the line: the search above the list.
 pub(super) fn offered(base: Done, list: List) -> Done {
-    let names = || {
-        list.rows()
-            .map(|dest| (short(&dest.name), dest.why.clone()))
-            .collect()
-    };
-    match tuning::get().flow {
-        // Just Search and its shortcut beside "Copied": a click on a row
-        // sends, and the capture is already on the clipboard to paste.
-        CapsuleFlow::List => Done {
-            text: if base.text.is_empty() {
-                copied().into()
-            } else {
-                base.text.clone()
-            },
-            ask: Some(tr("Search").into()),
-            ask_keys: true,
-            open: Some((TextEdit::default(), list)),
-            hand_off: false,
-            ..base
-        },
-        // One guess at a time on one quiet line; ⏎ sends it, ⇥ moves on.
-        CapsuleFlow::Toast => Done {
-            text: tr_fill(
-                "Send to {}",
-                &list
-                    .selected_dest()
-                    .map(|dest| short(&dest.name))
-                    .unwrap_or_default(),
-            ),
-            why: Some("⏎".into()),
-            ask: None,
-            cycle: list.rows().count() > 1,
-            sends: true,
-            ..base
-        },
-        // The frame alone, then the guesses as chips.
-        CapsuleFlow::MenuBar => Done {
-            text: String::new(),
-            why: None,
-            ask: None,
-            picks: names(),
-            ..base
-        },
-        CapsuleFlow::Cursor | CapsuleFlow::Notch => Done {
-            text: tr("Send to").into(),
-            why: None,
-            ask: None,
-            picks: names(),
-            ..base
-        },
+    // Local actions above, destinations below.
+    Done {
+        ask: Some(tr("Search").into()),
+        ask_keys: true,
+        open: Some((TextEdit::default(), list)),
+        inspect: false,
+        ..base
     }
 }

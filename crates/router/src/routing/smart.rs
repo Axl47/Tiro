@@ -1,4 +1,4 @@
-//! Deciding where a capture goes from what was seen around it (`docs/routing.md`).
+//! Deciding where a capture goes from what was seen around it.
 //!
 //! `look` gathers [`Evidence`]; [`decide`] turns it into a [`Judgement`] without reading the
 //! clock or doing I/O, so the same evidence always gives the same decision.
@@ -36,6 +36,9 @@ pub struct Evidence {
     /// The browser tab's URL, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The captured terminal's project folder, what a `routing.terminals` rule keys on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<PathBuf>,
     /// Why OpenCode's sessions couldn't all be read, when they couldn't: `candidates` holds
     /// what was read before it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,11 +115,17 @@ pub enum Source {
     /// A session named at the start of what was said ("tell scrawl …"; `named`). Obeyed ahead
     /// of everything but an address.
     Named,
+    /// The session a page names itself, by a `<meta name="opencode-session">` tag or an
+    /// `.opencode-session` file in its folder (`served::marker`). Obeyed ahead of rules.
+    Signed,
     /// A `routing.sites` rule covering the tab's URL. Obeyed ahead of weighing when it finds a
     /// session.
     Rule,
     /// A `routing.apps` rule covering the captured app (Jev routing). Obeyed like a site rule.
     AppRule,
+    /// A `routing.terminals` rule covering the captured terminal's folder. Obeyed like a site
+    /// rule.
+    TerminalRule,
     /// The git working tree the captured app's executable runs from (Jev routing): a dev build
     /// names its project like a localhost port does.
     DevBuild,
@@ -127,6 +136,9 @@ pub enum Source {
     /// Who published the file the tab shows, when a server serves it from outside its own
     /// project: the session the page names, or the one whose tool call wrote the file.
     Publisher,
+    /// The session OpenCode shows in the captured terminal: named by its window title or its
+    /// command line. Weighed, worth a little more than a folder.
+    TerminalSession,
     /// The captured terminal's focused pane.
     Terminal,
     /// The file the tab shows, when it's from outside the server's project: its path's words.
@@ -140,6 +152,9 @@ pub enum Source {
     Title,
     /// Words that were said.
     Speech,
+    /// Where the last capture of the same site, terminal folder or app was sent by hand (Hex's
+    /// Labs › Suggest the last session). Weighed, never obeyed: a suggestion on its own.
+    LastPick,
 }
 
 impl Source {
@@ -155,31 +170,37 @@ impl Source {
     fn label(self) -> &'static str {
         match self {
             Self::Named => "named",
+            Self::Signed => "signed",
             Self::Rule => "rule",
             Self::AppRule => "app-rule",
+            Self::TerminalRule => "terminal-rule",
             Self::DevBuild => "dev-build",
             Self::Page => "page",
             Self::Port => "port",
             Self::Publisher => "publisher",
+            Self::TerminalSession => "terminal-session",
             Self::Terminal => "terminal",
             Self::Document => "document",
             Self::Viewed => "viewed",
             Self::App => "app",
             Self::Title => "title",
             Self::Speech => "speech",
+            Self::LastPick => "last-pick",
         }
     }
 
     /// Full points for a clue of this source that names a candidate.
     fn points(self) -> u32 {
         match self {
-            Self::Named => 100,
+            Self::Named | Self::Signed | Self::TerminalSession => 100,
             Self::Rule
             | Self::AppRule
+            | Self::TerminalRule
             | Self::DevBuild
             | Self::Page
             | Self::Port
             | Self::Publisher => 95,
+            Self::LastPick => 80,
             Self::Terminal => 70,
             Self::Viewed => 60,
             Self::App => 50,
@@ -437,7 +458,13 @@ pub fn decide(evidence: &Evidence, policy: Policy) -> Judgement {
     if let Some(judgement) = ruled(evidence, Source::Named) {
         return judgement;
     }
-    for source in [Source::Rule, Source::AppRule, Source::DevBuild] {
+    for source in [
+        Source::Signed,
+        Source::Rule,
+        Source::AppRule,
+        Source::TerminalRule,
+        Source::DevBuild,
+    ] {
         if let Some(judgement) = ruled(evidence, source) {
             return judgement;
         }
@@ -467,8 +494,8 @@ fn addressed(evidence: &Evidence, address: &Address) -> Scored {
     }
 }
 
-/// The session a named address, a `routing.sites` or `routing.apps` rule, or a dev build
-/// (`source`) names, or the newest in its
+/// The session a named address, a signed page, a `routing.sites` or `routing.apps` rule, or a
+/// dev build (`source`) names, or the newest in its
 /// folder (any folder of the folder's repository counts), sent to without weighing. `None` when
 /// it names none open.
 fn ruled(evidence: &Evidence, source: Source) -> Option<Judgement> {
@@ -590,8 +617,11 @@ fn newest_in(candidates: &[Candidate], folder: &Folder) -> Option<Candidate> {
         .cloned()
 }
 
+/// The home folder or a filesystem root: `/` on macOS and Linux, or `/` or a
+/// drive's root (`C:\`) on Windows. A root is a path with no parent.
 pub(crate) fn is_home_or_root(path: &Path) -> bool {
-    path == Path::new("/") || crate::user_dirs::home_dir().is_some_and(|home| path == home)
+    (path.has_root() && path.parent().is_none())
+        || crate::user_dirs::home_dir().is_some_and(|home| path == home)
 }
 
 fn in_project(candidate: &Candidate, folder: &Folder) -> bool {
@@ -701,7 +731,7 @@ fn alternatives(ranking: &[Scored]) -> Vec<Scored> {
 fn with_named_sessions(evidence: &Evidence) -> Vec<Candidate> {
     let mut candidates = evidence.candidates.clone();
     for clue in &evidence.clues {
-        if let (Source::Page | Source::Publisher, Pointer::Session { id, .. }) =
+        if let (Source::Page | Source::Signed | Source::Publisher, Pointer::Session { id, .. }) =
             (clue.source, &clue.pointer)
             && !candidates.iter().any(|c| &c.id == id)
         {
@@ -709,6 +739,62 @@ fn with_named_sessions(evidence: &Evidence) -> Vec<Candidate> {
         }
     }
     candidates
+}
+
+/// The distinctive words in a folder's name: `anomaly-rune-ui` names `anomaly` and `rune`. A
+/// dev build's checkout is worth these when no session sits in the folder but one's title or
+/// folder uses the repository's own words.
+pub fn folder_words(folder: &Folder) -> Vec<String> {
+    let name = folder
+        .root
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    words(&name)
+        .into_iter()
+        .filter(|w| w.chars().count() >= 4 && !is_common(w))
+        .collect()
+}
+
+/// Whether `word` names `candidate` the way [`Candidate::names`] counts it.
+pub fn names_word(candidate: &Candidate, word: &str) -> bool {
+    candidate.names().get(word).is_some_and(|n| n.counts(word))
+}
+
+/// The sessions a dev build's checkout names by the repository's own words, when none sits in the
+/// folder: `anomaly-rune-ui` names a session titled "Rune UI". Jev's shortlist puts these before
+/// the newest sessions fill it.
+pub fn dev_build_named(evidence: &Evidence) -> Vec<Candidate> {
+    let mut found: Vec<Candidate> = Vec::new();
+    for folder in evidence
+        .clues
+        .iter()
+        .filter_map(|clue| match &clue.pointer {
+            Pointer::Folder(folder) if clue.source == Source::DevBuild => Some(folder),
+            _ => None,
+        })
+    {
+        for word in folder_words(folder) {
+            for candidate in evidence.candidates.iter() {
+                if names_word(candidate, &word) && !found.iter().any(|f| f.id == candidate.id) {
+                    found.push(candidate.clone());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What a folder clue adds to a hint: the sessions in it, or that none is, unless the folder is
+/// the home folder or `/` (where a capture says nothing about a project).
+pub fn folder_hint(folder: &Folder, inside: &[String]) -> Option<String> {
+    if is_home_or_root(&folder.root) {
+        return None;
+    }
+    Some(if inside.is_empty() {
+        "(no open session directly in that folder.)".to_owned()
+    } else {
+        format!("Sessions in that project: {}.", inside.join(", "))
+    })
 }
 
 /// How many candidates each word names.
@@ -818,6 +904,18 @@ fn support(
                     full / 2,
                     format!("{} (another checkout of the same repository)", clue.note),
                 )),
+                // A dev build's checkout name ("anomaly-rune-ui") still names a session when none
+                // sits in the folder: a session titled "Rune UI" is where its work goes. Other
+                // folders' names wait for a session in them.
+                Fit::None if clue.source == Source::DevBuild => {
+                    let word = folder_words(folder)
+                        .into_iter()
+                        .find(|w| names.get(w).is_some_and(|n| n.counts(w)))?;
+                    Some((
+                        full / 3,
+                        format!("{}: \u{201c}{word}\u{201d} names it", clue.note),
+                    ))
+                }
                 Fit::None => None,
             }
         }
@@ -1251,6 +1349,7 @@ mod tests {
             candidates: sessions(),
             now_ms: NOW,
             url: None,
+            terminal: None,
             sessions_error: None,
         }
     }
@@ -1296,8 +1395,11 @@ mod tests {
         e.clues[0] = folder(Source::Rule, "/p/nobody");
         let j = decide(&e, Policy::Weigh);
         assert_ne!(sent_to(&j), Some("ses_scrawl"));
-        // The user's own choice still beats a rule.
+        // A page naming its session beats the rule, and the user's own choice beats both.
         e.clues[0] = folder(Source::Rule, "/p/scrawl");
+        e.clues.push(named(Source::Signed, "ses_signer"));
+        assert_eq!(sent_to(&decide(&e, Policy::Weigh)), Some("ses_signer"));
+        assert_eq!(sent_to(&decide(&e, Policy::Ladder)), Some("ses_signer"));
         e.address = Some(Address::Chosen("ses_ios".into()));
         assert_eq!(sent_to(&decide(&e, Policy::Weigh)), Some("ses_ios"));
     }
@@ -1306,6 +1408,7 @@ mod tests {
     fn app_rules_and_dev_builds_send_ahead_of_weighing() {
         for (source, via) in [
             (Source::AppRule, "app-rule"),
+            (Source::TerminalRule, "terminal-rule"),
             (Source::DevBuild, "dev-build"),
         ] {
             let mut e = ev(vec![

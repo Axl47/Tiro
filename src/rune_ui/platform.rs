@@ -8,6 +8,8 @@
 //! preview data and record the requests, so macOS and Windows surfaces render
 //! and are tested on Linux; a native host fills the same data on its own OS.
 
+use std::path::PathBuf;
+
 use super::meetings::Meeting;
 use crate::audio::hex_microphone::{
     DemoPlaybackTrack, DemoSnapshot, DemoSourceKind, HexMicrophoneStatus, TunedFilterConfig,
@@ -31,7 +33,7 @@ pub(super) enum Os {
 pub(super) struct Capabilities {
     pub(super) os: Os,
     /// Meeting recording and its pane, with the recordings and their
-    /// settings (beta, in Labs).
+    /// settings.
     pub(super) meetings: bool,
     /// Calendar meeting reminders: the Calendar card under Meetings
     /// (macOS, EventKit).
@@ -62,6 +64,31 @@ pub(super) struct Capabilities {
     /// Input-source changes can operate the installed-model picker (macOS,
     /// Windows, and Linux on X11; Wayland has no general layout protocol).
     pub(super) keyboard_model_switching: bool,
+    /// A mode's speech model and language follow the frontmost application
+    /// (macOS and Windows; Labs › Switch model with app).
+    pub(super) app_model_switching: bool,
+    /// Labs › Transform typed text: run Output steps on text already typed in
+    /// the focused field and replace it (Linux).
+    pub(super) typed_text: bool,
+    /// Words on screen: read names and terms visible in the focused window
+    /// through Accessibility as temporary vocabulary (macOS).
+    pub(super) screen_vocabulary: bool,
+    /// Learn from corrections: watch the pasted field through Accessibility
+    /// and add corrected names to Vocabulary (macOS).
+    pub(super) learn_from_corrections: bool,
+    /// Speaker names: read who is speaking in Slack huddles to name remote
+    /// speakers in meeting transcripts (macOS Accessibility, Windows UI
+    /// Automation).
+    pub(super) meeting_speaker_names: bool,
+    /// Import audio: decode a local audio file into a meeting in Meetings
+    /// (macOS AVFoundation bridge).
+    pub(super) meeting_import: bool,
+    /// Labs › AirPods direct microphone: direct Linux Bluetooth L2CAP/DoAP
+    /// dictation capture without switching A2DP into hands-free call audio.
+    pub(super) airpods_direct_capture: bool,
+    /// Hex links its own `hex` onto PATH: General's Control with an agent
+    /// installs the link and its sheet has a Command-line tool row (macOS).
+    pub(super) cli_link: bool,
 }
 
 impl Capabilities {
@@ -80,6 +107,14 @@ impl Capabilities {
         fun: true,
         modifier_sides: false,
         keyboard_model_switching: true,
+        app_model_switching: false,
+        typed_text: true,
+        screen_vocabulary: false,
+        learn_from_corrections: false,
+        meeting_speaker_names: false,
+        meeting_import: false,
+        airpods_direct_capture: true,
+        cli_link: false,
     };
 
     pub(super) const MACOS: Self = Self {
@@ -97,6 +132,14 @@ impl Capabilities {
         fun: true,
         modifier_sides: true,
         keyboard_model_switching: true,
+        app_model_switching: true,
+        typed_text: false,
+        screen_vocabulary: true,
+        learn_from_corrections: true,
+        meeting_speaker_names: true,
+        meeting_import: true,
+        airpods_direct_capture: false,
+        cli_link: true,
     };
 
     pub(super) const WINDOWS: Self = Self {
@@ -114,6 +157,14 @@ impl Capabilities {
         fun: false,
         modifier_sides: true,
         keyboard_model_switching: true,
+        app_model_switching: true,
+        typed_text: false,
+        screen_vocabulary: false,
+        learn_from_corrections: false,
+        meeting_speaker_names: true,
+        meeting_import: false,
+        airpods_direct_capture: false,
+        cli_link: false,
     };
 
     /// This OS's capabilities, with the rows its window host decides.
@@ -162,7 +213,7 @@ impl CalendarView {
         Self {
             access: CalendarAccess::FullAccess,
             calendars: vec![
-                calendar("work", "Work", "kit@anoma.ly"),
+                calendar("work", "Work", "alex@example.com"),
                 calendar("home", "Home", "iCloud"),
                 calendar("birthdays", "Birthdays", "Other"),
             ],
@@ -173,7 +224,7 @@ impl CalendarView {
                     Some(CallProvider::GoogleMeet),
                 ),
                 meeting("Rune review", "Today · 4:00 PM", Some(CallProvider::Zoom)),
-                meeting("1:1 with Dax", "Tomorrow · 10:00 AM", None),
+                meeting("1:1 with Sam", "Tomorrow · 10:00 AM", None),
             ],
             connecting: false,
             error: None,
@@ -261,6 +312,9 @@ pub(super) enum ScrawlRequest {
     /// ever quits it.
     QuitScrawl,
     RevealFolder,
+    /// Open the captures folder chooser. Linux and Windows open it from the
+    /// window (`scrawl::folder`), which saves their settings.
+    #[cfg(target_os = "macos")]
     ChooseFolder,
 }
 
@@ -268,6 +322,8 @@ pub(super) enum ScrawlRequest {
 #[derive(Clone, Debug)]
 pub(super) struct PlatformState {
     pub(super) caps: Capabilities,
+    /// Whether this Linux window is on Wayland (previews are).
+    pub(super) wayland: bool,
     pub(super) input_sources: Vec<crate::transcription::keyboard_model_switching::InputSource>,
     /// Microphone, Accessibility, and whether the selected
     /// speech model is installed. Every permission is ready where the OS has
@@ -306,15 +362,37 @@ pub(super) struct PlatformState {
     /// A Wayland desktop without data-control (GNOME): a paste can't put
     /// the clipboard back unless Labs › Restore clipboard on GNOME is on.
     pub(super) clipboard_unrestorable: bool,
+    /// This Wayland desktop offers no input-method protocol, so Labs › Live
+    /// typing can't work here (GNOME, KDE): its card says so. Fixtures keep
+    /// it false.
+    pub(super) live_typing_unsupported: bool,
+    /// This Wayland compositor offers `xx-hotkey-v1`, so Labs › Compositor
+    /// shortcuts can bind there (Hyprland 0.57+). Fixtures keep it false.
+    pub(super) compositor_hotkeys: bool,
     /// A scene's state: [`Self::setup_status`] reports `permissions` on
     /// every OS rather than asking this computer.
     preview: bool,
     /// Developer builds: keeps Meetings available without opt-in in debug builds
     /// (`crate::DEVELOPER_FEATURES_ENABLED` on a native host).
     pub(super) developer: bool,
-    /// macOS 27 lists Accessibility as "Device Control and Data Access"
+    /// macOS 27 lists Accessibility as "Device Control and Data Access", and
+    /// 27.3 as "System & App Protection Override"
     /// (`permission_guide::list_name`); the permission rows use that name.
     pub(super) accessibility_renamed: bool,
+    /// Whether System Settings takes a tile dragged into the Accessibility
+    /// list (`permission_guide::drag_supported`); macOS 27.3 adds Hex with +
+    /// instead, so no copy asks for a drag there.
+    pub(super) accessibility_drag_supported: bool,
+    /// Whether macOS 27.3 split Accessibility from System & App Protection
+    /// Override (`permission_guide::split_accessibility`). There posting key
+    /// events is its own grant, and the post-event preflight can stay false
+    /// after a grant until Hex restarts, so a stale row offers a restart
+    /// rather than a TCC reset that would drop the grant.
+    pub(super) accessibility_split: bool,
+    /// Whether that one restart was already used (`onboarding::
+    /// post_event_restart_recorded`). A row that still reads stale then takes
+    /// the reset flow, so a grant that never lands cannot restart forever.
+    pub(super) accessibility_restart_done: bool,
     /// The Hex Microphone's live filter tuning
     /// (`hex_microphone::current_tuned_config`).
     pub(super) tuning: TunedFilterConfig,
@@ -349,6 +427,9 @@ pub(super) enum HudDemo {
 pub(super) struct HudLab {
     pub(super) tuning: crate::rune_hud::dot_scope::Tuning,
     pub(super) demo: HudDemo,
+    /// The Recording demo acts as if the shortcut is held, so hovering the
+    /// HUD shows Lock -> Submit while Labs › Liquid Glass HUD is on.
+    pub(super) hold: bool,
 }
 
 /// The Voice Filter pane's demo controls (`hex_microphone`'s demo functions).
@@ -362,10 +443,24 @@ pub(super) enum DemoRequest {
     StopPlayback,
 }
 
+/// Whether this real Linux session is Wayland; other OSes have no row that
+/// asks, and a preview is Wayland so its Linux scenes show the Wayland labs.
+fn wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::session::LinuxSession::detect().is_wayland()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 impl PlatformState {
     pub(super) fn new(caps: Capabilities) -> Self {
         Self {
             caps,
+            wayland: wayland_session(),
             input_sources: Vec::new(),
             permissions: crate::desktop::onboarding::status_with_transcription_model(false),
             permissions_asked: Vec::new(),
@@ -383,9 +478,14 @@ impl PlatformState {
             relaunch_failed: false,
             paste: None,
             clipboard_unrestorable: false,
+            live_typing_unsupported: false,
+            compositor_hotkeys: false,
             preview: false,
             developer: false,
             accessibility_renamed: false,
+            accessibility_drag_supported: true,
+            accessibility_split: false,
+            accessibility_restart_done: false,
             tuning: TunedFilterConfig::default(),
             demo: None,
             hud: HudLab::default(),
@@ -412,15 +512,11 @@ impl PlatformState {
     /// Adopts what the window host's login item reported: `None` where the
     /// host has no such row (it stays unavailable), an error beside the last
     /// known state.
-    pub(super) fn set_login_item(&mut self, result: Option<Result<bool, String>>) {
+    pub(super) fn set_login_item(&mut self, result: Option<Result<LoginItemStatus, String>>) {
         match result {
             None => {}
-            Some(Ok(enabled)) => {
-                self.login_item = Some(if enabled {
-                    LoginItemStatus::Enabled
-                } else {
-                    LoginItemStatus::Disabled
-                });
+            Some(Ok(status)) => {
+                self.login_item = Some(status);
                 self.login_item_error = None;
             }
             Some(Err(error)) => {
@@ -494,6 +590,16 @@ impl PlatformState {
         self.permissions_stale.retain(|entry| *entry != kind);
     }
 
+    /// Whether a stale row should offer Restart Hex rather than resetting TCC:
+    /// macOS 27.3's post-event preflight keeps its launch-time answer, so a
+    /// reset there would drop a grant that may already be on. One restart is
+    /// offered per pending grant; a row stale after it takes the reset flow.
+    fn restart_on_stale(&self, kind: PermissionKind) -> bool {
+        self.accessibility_split
+            && !self.accessibility_restart_done
+            && kind == PermissionKind::Accessibility
+    }
+
     pub(super) fn control_for(
         &self,
         kind: PermissionKind,
@@ -502,6 +608,10 @@ impl PlatformState {
         use super::lists::PermissionControl;
         if permitted {
             PermissionControl::Allowed
+        } else if self.stale(kind) && self.restart_on_stale(kind) {
+            // macOS 27.3: the post-event preflight reads stale until Hex
+            // restarts, so resetting TCC would drop a grant that is already on.
+            PermissionControl::Restart
         } else if self.stale(kind) {
             PermissionControl::Stale
         } else if self.asked(kind) {
@@ -516,6 +626,7 @@ impl PlatformState {
     pub(super) fn preview(caps: Capabilities) -> Self {
         let mut state = Self::new(caps);
         state.preview = true;
+        state.wayland = true;
         let ready = PermissionState::Ready;
         state.permissions = SetupStatus {
             microphone: ready,
@@ -548,15 +659,41 @@ impl PlatformState {
     }
 }
 
-/// A meeting action the pane asks the meetings runtime for.
+/// A meeting action the pane asks the meetings runtime for. Reveal carries the
+/// `RevealTarget` the pane labeled its menu item with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MeetingRequest {
     Start,
     Stop,
-    Rename { id: String, title: String },
+    /// Import a local audio file as a meeting (macOS; Labs › Import audio).
+    Import(PathBuf),
+    /// Delete selected lines from a saved meeting's transcript
+    /// (Labs › Delete transcript lines).
+    DeleteTranscript {
+        id: String,
+        entries: Vec<crate::meeting::TranscriptEntryKey>,
+    },
+    /// Leave Hex's microphone out of the recording under way, or put it back
+    /// (macOS; Labs › Mute the microphone while recording).
+    SetMicrophoneMuted(bool),
+    /// Mute call playback to ears while recording continues, or restore it
+    /// (macOS; Labs › Meeting radar).
+    #[allow(dead_code)]
+    SetPlaybackMuted(bool),
+    Rename {
+        id: String,
+        title: String,
+    },
+    /// Replace a finished meeting's tags (Labs › Meeting tags).
+    SetTags {
+        id: String,
+        tags: Vec<String>,
+    },
     Trash(String),
     Summarize(String),
-    Reveal(String),
+    /// Labs › Transcribe meetings again: start, cancel, restore, or dismiss.
+    Retranscribe(crate::meeting::retranscribe::Request),
+    Reveal(crate::meeting::RevealTarget),
     RevealFolder,
     ChooseFolder,
 }
@@ -569,6 +706,7 @@ pub(super) enum PlatformRequest {
     SystemAudio,
     SetLaunchAtLogin(bool),
     OpenLoginItemSettings,
+    RefreshLoginItem,
     InstallHexMicrophone,
     UninstallHexMicrophone,
     Meeting(MeetingRequest),
@@ -642,7 +780,9 @@ pub(super) fn poll_voice_filter(state: &mut PlatformState, refresh: bool) -> boo
             state.tuning = tuning;
             changed = true;
         }
-        let status = on.then(mic::status);
+        // A stable build has no filter, but an installed driver still needs
+        // its Uninstall.
+        let status = (on || mic::driver_bundle_installed()).then(mic::status);
         if state.hex_microphone != status {
             state.hex_microphone = status;
             changed = true;
@@ -703,6 +843,10 @@ impl PlatformHost {
                     )
                     .map_err(|error| format!("{error:#}"))?;
                 }
+                if request == PlatformRequest::OpenLoginItemSettings {
+                    crate::desktop::opencode_catalog::open_url("ms-settings:startupapps")
+                        .map_err(|error| format!("{error:#}"))?;
+                }
                 if let PlatformRequest::Scrawl(request) = request {
                     scrawl_request(request);
                 }
@@ -749,6 +893,20 @@ impl PlatformHost {
     pub(super) fn is_fixture(&self) -> bool {
         matches!(self, Self::Fixture(_))
     }
+
+    /// Re-reads Launch at login from the OS (non-blocking worker refresh on
+    /// macOS, direct registry/autostart read on Windows and Linux). Fixtures
+    /// keep their scripted state untouched.
+    pub(super) fn refresh_login_item(&mut self, state: &mut PlatformState) {
+        match self {
+            Self::Local(_) => state.set_login_item(super::host::launch_at_login()),
+            Self::Native(host) => {
+                state.login_item_checking = true;
+                let _ = host.send(PlatformRequest::RefreshLoginItem);
+            }
+            Self::Fixture(_) => {}
+        }
+    }
 }
 
 /// The Annotate pane on Linux and Windows. Linux's portal asks for the screen at each capture and
@@ -763,8 +921,8 @@ fn scrawl_poll(state: &mut PlatformState) -> bool {
     true
 }
 
-/// Reveals the captures folder; choosing another is set in `settings.json`
-/// (`capture.folder`) for now.
+/// Reveals the captures folder. Choosing another is the window's own
+/// (`scrawl::folder`), since it saves the settings here.
 #[cfg(not(target_os = "macos"))]
 fn scrawl_request(request: ScrawlRequest) {
     if request == ScrawlRequest::RevealFolder {
@@ -844,12 +1002,60 @@ const DIFFERENCES: &[(&str, Difference)] = &[
         "modifier_sides",
         Difference::Impossible("X11 grabs and the Wayland portal see no sides"),
     ),
+    (
+        "app_model_switching",
+        Difference::Pending(
+            "the Linux service has no foreground-mode model switch; X11 could watch the \
+             focused app the way mode matching already does",
+        ),
+    ),
+    (
+        "typed_text",
+        Difference::OsPattern(
+            "the feature reads and replaces text in the focused Linux app; macOS and Windows \
+             would need their own adapters",
+        ),
+    ),
+    (
+        "screen_vocabulary",
+        Difference::Pending(
+            "only macOS reads terms from the focused window through Accessibility so far",
+        ),
+    ),
+    (
+        "learn_from_corrections",
+        Difference::Pending(
+            "only macOS watches the pasted text field through Accessibility so far",
+        ),
+    ),
+    (
+        "meeting_speaker_names",
+        Difference::Pending(
+            "macOS reads call-app speakers through Accessibility and Windows through UI              Automation; Linux has no call-app speaker reader yet",
+        ),
+    ),
+    (
+        "meeting_import",
+        Difference::Pending("only macOS links the AVFoundation audio-import decoder bridge so far"),
+    ),
+    (
+        "airpods_direct_capture",
+        Difference::OsPattern(
+            "direct userspace Bluetooth L2CAP/DoAP capture uses Linux AF_BLUETOOTH sockets and BlueZ; macOS negotiates high-quality AirPods capture in CoreAudio",
+        ),
+    ),
+    (
+        "cli_link",
+        Difference::OsPattern(
+            "hex stays inside Hex.app on macOS; the Linux and Windows installers put it on PATH",
+        ),
+    ),
 ];
 
 impl Capabilities {
     /// Every capability by name. Destructuring makes a new capability a
     /// compile error here until it is named.
-    pub(super) fn fields(self) -> [(&'static str, bool); 13] {
+    pub(super) fn fields(self) -> [(&'static str, bool); 21] {
         let Self {
             os: _,
             meetings,
@@ -865,6 +1071,14 @@ impl Capabilities {
             fun,
             modifier_sides,
             keyboard_model_switching,
+            app_model_switching,
+            typed_text,
+            screen_vocabulary,
+            learn_from_corrections,
+            meeting_speaker_names,
+            meeting_import,
+            airpods_direct_capture,
+            cli_link,
         } = self;
         [
             ("meetings", meetings),
@@ -880,8 +1094,34 @@ impl Capabilities {
             ("fun", fun),
             ("modifier_sides", modifier_sides),
             ("keyboard_model_switching", keyboard_model_switching),
+            ("app_model_switching", app_model_switching),
+            ("typed_text", typed_text),
+            ("screen_vocabulary", screen_vocabulary),
+            ("learn_from_corrections", learn_from_corrections),
+            ("meeting_speaker_names", meeting_speaker_names),
+            ("meeting_import", meeting_import),
+            ("airpods_direct_capture", airpods_direct_capture),
+            ("cli_link", cli_link),
         ]
     }
+}
+
+/// What this OS's Hex can do, by capability name, for `hex status` and the
+/// settings `hex settings` can change here.
+pub(crate) fn capabilities() -> std::collections::BTreeMap<String, bool> {
+    Capabilities::current()
+        .fields()
+        .into_iter()
+        .map(|(name, on)| (name.to_owned(), on))
+        .collect()
+}
+
+/// Whether this OS's Hex has the capability `name` ([`capabilities`]).
+pub(crate) fn capability(name: &str) -> bool {
+    Capabilities::current()
+        .fields()
+        .into_iter()
+        .any(|(field, on)| field == name && on)
 }
 
 #[cfg(test)]

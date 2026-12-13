@@ -1,3 +1,5 @@
+pub(crate) mod airpods;
+pub(crate) mod annotate_overlays;
 pub(crate) mod app;
 pub(crate) mod atspi;
 pub(crate) mod audio_control;
@@ -5,6 +7,7 @@ pub(crate) mod background;
 pub(crate) mod clipboard;
 pub(crate) mod context;
 pub(crate) mod dictation;
+pub(crate) mod dictation_helpers;
 pub(crate) mod gnome_shortcuts;
 pub(crate) mod gsettings;
 pub(crate) mod icons;
@@ -12,21 +15,25 @@ pub(crate) mod icons;
 #[path = "linux/input.rs"]
 pub(crate) mod linux_input;
 pub(crate) use linux_input as input;
-pub(crate) mod input_route;
+pub(crate) mod live_typing;
 pub(crate) mod login_item;
 pub(crate) mod meeting_capsules;
+pub(crate) mod output;
 pub(crate) mod paste;
+pub(crate) mod pipewire;
+pub(crate) mod pointer_output;
 pub(crate) mod portal;
 pub(crate) mod remote_desktop;
 pub(crate) mod rune_hud;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod tray;
+pub(crate) mod typed_text;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use color_eyre::Result;
 
 use crate::control::cli::ControlCli;
@@ -36,6 +43,7 @@ use crate::linux::service::{Activation, Launch};
 #[command(
     name = "hex",
     version = crate::VERSION,
+    long_version = option_env!("HEX_LOCAL_LONG_VERSION"),
     about = "Local, observable voice recognition (Linux beta)",
     long_about = "Local, observable voice recognition (Linux beta).\n\n\
         Control commands (status, dictation, settings, model, window, …) drive the one running \
@@ -82,6 +90,39 @@ enum Command {
     Devices,
 }
 
+/// What a command adopts from this desktop before it starts any thread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionAdoption {
+    /// The service and the foreground listener also adopt with no display at
+    /// all (#756).
+    Service,
+    /// A launcher adopts only behind Xwayland's `DISPLAY`, so the session it
+    /// computes and writes to `session.env` is the one its service reports.
+    /// The adopted `WAYLAND_DISPLAY` is what makes winit choose Wayland,
+    /// matching `LinuxSession::detect`, even when `DISPLAY` is also set.
+    Launcher,
+}
+
+/// The service and the foreground `hex dictate` listener adopt the session's
+/// Wayland display when their unit or shell has none (#756, #1506). A
+/// launcher adopts only behind Xwayland's `DISPLAY`, before it computes or
+/// writes the session environment; with no display at all it keeps today's
+/// behavior, including "Start Hex from your graphical login session" when it
+/// would start the unit. The window, commands that only forward or read, and
+/// the embedded service keep whatever display their parent gave them.
+fn session_adoption(command: &Command) -> Option<SessionAdoption> {
+    match command {
+        Command::Service { embedded: false } | Command::Dictate { .. } => {
+            Some(SessionAdoption::Service)
+        }
+        // `hex start` spawns `hex app --hidden`, which is the launcher that
+        // writes session.env; `hex restart` writes it itself.
+        Command::App { rune_args, .. } if rune_args.is_empty() => Some(SessionAdoption::Launcher),
+        Command::Control(ControlCli::Restart { .. }) => Some(SessionAdoption::Launcher),
+        _ => None,
+    }
+}
+
 pub(crate) fn run(shutdown: &'static AtomicBool) -> Result<()> {
     let activation = crate::linux::service::Activation::take_from_environment();
     crate::linux::service::refresh_x_authority();
@@ -90,21 +131,28 @@ pub(crate) fn run(shutdown: &'static AtomicBool) -> Result<()> {
         hidden: false,
         rune_args: Vec::new(),
     });
+    // Before the log, which starts a thread, and before `hex restart` writes
+    // session.env: a launcher and the service it talks to must agree on the
+    // session (#756, #1506).
+    let adopted = match session_adoption(&command) {
+        Some(SessionAdoption::Service) => crate::linux::service::adopt_wayland_display(),
+        Some(SessionAdoption::Launcher) => {
+            crate::linux::service::adopt_wayland_display_for_launcher()
+        }
+        None => None,
+    };
     // Control and read commands talk to the running Hex or read files: no
     // log, lock, or Hex of their own.
     let command = match command {
-        Command::Control(command) => crate::control::cli::finish(crate::control::cli::run(command)),
+        Command::Control(command) => {
+            crate::control::cli::finish(crate::control::cli::run(command, Cli::command))
+        }
         Command::Stop => crate::control::cli::finish(crate::control::cli::send(
             crate::control::ControlCommand::Quit { force: false },
             Default::default(),
         )),
         command => command,
     };
-    // Before the log, which starts a thread: the service may need the
-    // session's Wayland display (#756).
-    let adopted = matches!(command, Command::Service { embedded: false })
-        .then(crate::linux::service::adopt_wayland_display)
-        .flatten();
     // Rune reads its own flags (`--snap`, `--scene`, …) from the process
     // arguments. A render draws fixtures: no log or data folder of its own.
     if let Command::App { rune_args, .. } = &command
@@ -155,8 +203,9 @@ pub(crate) fn run(shutdown: &'static AtomicBool) -> Result<()> {
                 ),
                 None,
                 Default::default(),
-                // Only shortcuts drive a foreground listener.
-                std::sync::mpsc::channel().1.into(),
+                // Only shortcuts drive a foreground listener: the service's
+                // `hex` commands can't reach it.
+                crate::linux::input::CommandQueue::disconnected(),
                 Default::default(),
                 std::sync::mpsc::channel().1,
             )
@@ -199,7 +248,68 @@ fn launch(
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, ControlCli};
+    use super::{Cli, Command, ControlCli, SessionAdoption, session_adoption};
+
+    #[test]
+    fn the_cli_prints_completion_scripts() {
+        use clap_complete::Shell;
+
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "hex", &mut script);
+            let script = String::from_utf8(script).expect("a completion script is UTF-8");
+            assert!(
+                script.contains("dictation"),
+                "{shell:?} script has no dictation"
+            );
+            assert!(
+                script.contains("service"),
+                "{shell:?} script has no Linux-only service command"
+            );
+        }
+    }
+
+    #[test]
+    fn the_service_adopts_any_display_and_launchers_only_xwayland() {
+        assert_eq!(
+            session_adoption(&Command::Service { embedded: false }),
+            Some(SessionAdoption::Service)
+        );
+        assert_eq!(
+            session_adoption(&Command::Dictate { device: None }),
+            Some(SessionAdoption::Service)
+        );
+        assert_eq!(session_adoption(&Command::Service { embedded: true }), None);
+        assert_eq!(
+            session_adoption(&Command::App {
+                hidden: true,
+                rune_args: Vec::new(),
+            }),
+            Some(SessionAdoption::Launcher)
+        );
+        assert_eq!(
+            session_adoption(&Command::Control(ControlCli::Restart {
+                force: false,
+                output: Default::default(),
+            })),
+            Some(SessionAdoption::Launcher)
+        );
+        // `hex start` sends the detached `hex app --hidden` that adopts.
+        assert_eq!(
+            session_adoption(&Command::Control(ControlCli::Start {
+                output: Default::default(),
+            })),
+            None
+        );
+        assert_eq!(
+            session_adoption(&Command::App {
+                hidden: true,
+                rune_args: vec!["--snap".into(), "out.png".into()],
+            }),
+            None
+        );
+        assert_eq!(session_adoption(&Command::Devices), None);
+    }
 
     #[test]
     fn the_shared_control_commands_parse_beside_linuxs_own() {
@@ -209,6 +319,7 @@ mod tests {
             &["hex", "status", "--json"][..],
             &["hex", "dictation", "stop", "--print"],
             &["hex", "paste-last"],
+            &["hex", "typed-text"],
             &["hex", "settings", "set", "sound_effects", "off"],
             &["hex", "model", "use", "parakeet_v3", "--language", "pl"],
             &["hex", "model", "install"],

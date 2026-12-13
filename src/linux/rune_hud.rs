@@ -93,14 +93,34 @@ impl LinuxIndicator {
         self.recording = recording;
     }
 
-    /// The oldest submitted dictation finished: pasted, or failed.
-    pub(crate) fn finished(&mut self, pasted: bool) {
+    /// The oldest submitted dictation finished: pasted, or failed with why.
+    pub(crate) fn finished(&mut self, failure: Option<&str>) {
         if let Some(job_id) = self.jobs.pop_front() {
-            self.send(if pasted {
-                HudEvent::JobCompleted { job_id }
+            self.send(if let Some(message) = failure {
+                HudEvent::JobFailed {
+                    job_id,
+                    message: Some(message.to_owned()),
+                }
             } else {
-                HudEvent::JobFailed { job_id }
+                HudEvent::JobCompleted { job_id }
             });
+        }
+    }
+
+    /// Shows `message` as the HUD's failure notice (Labs › Failure
+    /// notices) for something that failed outside a dictation job, such as a
+    /// model switch with no installed model. No sound plays.
+    pub(crate) fn failed(&mut self, message: String) {
+        self.send(HudEvent::Failed {
+            message: Some(message),
+        });
+    }
+
+    /// The oldest submitted dictation was deliberately discarded: close it
+    /// as cancelled, as [`Self::finished`] closes a completed one.
+    pub(crate) fn discarded(&mut self) {
+        if let Some(job_id) = self.jobs.pop_front() {
+            self.send(HudEvent::JobCancelled { job_id });
         }
     }
 

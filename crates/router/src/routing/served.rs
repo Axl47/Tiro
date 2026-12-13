@@ -1,10 +1,8 @@
 //! Pages a server on this Mac serves from outside its own project, such as a shared artifact
-//! gallery: which file the tab shows, and which session published it (`docs/routing.md`, "Pages
-//! from a file server"). The server's folder says nothing about who owns such a page.
+//! gallery: which file the tab shows, and which session published it. The server's folder says nothing about who owns such a page.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -25,7 +23,7 @@ pub enum Served {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub file: PathBuf,
-    /// The folder the URL's path was found under (`~/code/home/artifacts`).
+    /// The folder the URL's path was found under (`~/projects/workspace/artifacts`).
     pub root: PathBuf,
 }
 
@@ -71,7 +69,7 @@ pub fn file_path(url: &str) -> Option<Vec<String>> {
         .collect();
     if segments
         .iter()
-        .any(|s| s == "." || s == ".." || s.contains('/'))
+        .any(|s| s == "." || s == ".." || s.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0')))
     {
         return None;
     }
@@ -95,13 +93,17 @@ pub fn locate(
 ) -> Served {
     if let Some((prefix, folder)) = servers
         .iter()
-        .filter(|(prefix, _)| url.starts_with(prefix.as_str()))
+        .filter(|(prefix, _)| covers_prefix(prefix, url))
         .max_by_key(|(prefix, _)| prefix.len())
     {
-        let rest = &url[prefix.len()..];
+        let rest = &url[prefix.trim_end_matches('/').len()..];
         let file = file_path(&format!("http://x/{rest}"))
             .map(|segments| join(folder, &segments))
             .unwrap_or_else(|| folder.clone());
+        // A symlinked folder in the server's mapping may not lead out of it.
+        if !contained(&file, folder) {
+            return Served::Unknown;
+        }
         return Served::Elsewhere(Page {
             file,
             root: folder.clone(),
@@ -111,8 +113,19 @@ pub fn locate(
         return Served::Project;
     };
     let (project, _) = super::project_root(listener);
-    if find(&segments, std::slice::from_ref(&project)).is_some() {
-        return Served::Project;
+    if let Some(page) = find(&segments, std::slice::from_ref(&project)) {
+        // A folder in the server's project that sessions publish into says nothing about it.
+        return match page
+            .file
+            .parent()
+            .and_then(|dir| content_root(dir, servers))
+        {
+            Some(root) => Served::Elsewhere(Page {
+                file: page.file,
+                root,
+            }),
+            None => Served::Project,
+        };
     }
     let others: Vec<PathBuf> = roots
         .iter()
@@ -127,6 +140,39 @@ pub fn locate(
 
 fn join(base: &Path, segments: &[String]) -> PathBuf {
     segments.iter().fold(base.to_path_buf(), |p, s| p.join(s))
+}
+
+/// Whether a `routing.servers` prefix covers `url` on an origin or path boundary, so `:4000`
+/// never matches `:40000` and `/artifacts` never matches `/artifacts-old`.
+fn covers_prefix(prefix: &str, url: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return false;
+    }
+    match url.strip_prefix(prefix) {
+        Some("") => true,
+        Some(rest) => rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'),
+        None => false,
+    }
+}
+
+/// Whether `file` stays inside `base` once symlinks are followed, even when it doesn't exist
+/// yet: the deepest existing ancestor is canonicalized and the rest of the path joined onto it.
+fn contained(file: &Path, base: &Path) -> bool {
+    let Ok(base) = base.canonicalize() else {
+        return false;
+    };
+    let mut candidate = file;
+    loop {
+        if let Ok(real) = candidate.canonicalize() {
+            let rest = file.strip_prefix(candidate).unwrap_or(Path::new(""));
+            return real.join(rest).starts_with(&base);
+        }
+        match candidate.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => candidate = parent,
+            _ => return false,
+        }
+    }
 }
 
 /// The file at the longest tail of `segments` (at least the file and its folder) under one of
@@ -156,7 +202,8 @@ fn find(segments: &[String], roots: &[PathBuf]) -> Option<Page> {
             if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target") {
                 continue;
             }
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            // A symlinked folder counts (`artifacts` -> another disk).
+            if entry.path().is_dir() {
                 add(entry.path());
             }
         }
@@ -166,7 +213,7 @@ fn find(segments: &[String], roots: &[PathBuf]) -> Option<Page> {
         let mut found: Vec<Page> = Vec::new();
         for base in &bases {
             let file = join(base, tail);
-            if file.is_file() && !found.iter().any(|p| p.file == file) {
+            if file.is_file() && contained(&file, base) && !found.iter().any(|p| p.file == file) {
                 found.push(Page {
                     file,
                     root: base.clone(),
@@ -183,14 +230,19 @@ fn find(segments: &[String], roots: &[PathBuf]) -> Option<Page> {
 }
 
 /// The folder sessions publish into, when a server runs inside it rather than in a project of
-/// its own (`~/code/home/artifacts/2026-10-20-onboarding/story`): a `routing.servers` folder or
+/// its own (`~/projects/workspace/artifacts/onboarding-demo/story`): a `routing.servers` folder or
 /// a folder named `artifacts` above `dir`, else the folder above the nearest one holding an
 /// `.opencode-session`, within `dir`'s project.
 pub fn content_root(dir: &Path, servers: &[(String, PathBuf)]) -> Option<PathBuf> {
+    // A listener's folder is read as it is on disk; config may name it through a symlink.
+    let inside = |folder: &Path| {
+        (dir.starts_with(folder) && dir != folder)
+            || (real(dir).starts_with(real(folder)) && real(dir) != real(folder))
+    };
     if let Some(folder) = servers
         .iter()
         .map(|(_, folder)| folder)
-        .filter(|folder| dir.starts_with(folder) && dir != folder.as_path())
+        .filter(|folder| inside(folder))
         .max_by_key(|folder| folder.components().count())
     {
         return Some(folder.clone());
@@ -241,6 +293,11 @@ pub fn changes(dir: &Path) -> Vec<u64> {
         .collect()
 }
 
+/// `path` as it is on disk (symlinks resolved), or as given when it can't be read.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn modified_ms(path: &Path) -> Option<u64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(
@@ -267,9 +324,11 @@ pub fn marker(page: &Page) -> Option<(String, String)> {
             format!("{} names it in a meta tag", page.file.display()),
         ));
     }
-    let mut dir = page.file.parent();
+    // Compared as they are on disk, so a root reached through a symlink still holds the file.
+    let (folder, root) = (page.file.parent().map(real), real(&page.root));
+    let mut dir = folder.as_deref();
     while let Some(d) = dir {
-        if d == page.root || !d.starts_with(&page.root) {
+        if d == root || !d.starts_with(&root) {
             break;
         }
         let file = d.join(".opencode-session");
@@ -377,8 +436,6 @@ const READ_ONLY_TOOLS: [&str; 5] = ["read", "grep", "glob", "list", "webfetch"];
 /// Points for a session whose tool call wrote the file, and for one that only used its folder.
 pub const WROTE: u32 = 95;
 pub const USED: u32 = 60;
-/// Points for a page that names its session.
-pub const MARKED: u32 = 100;
 /// The serving process's folder, when the page is a file from elsewhere.
 pub const SERVER_ONLY: u32 = 15;
 /// The serving process's folder, when it's inside a folder sessions publish into: its project
@@ -492,21 +549,14 @@ pub fn opencode_writes(needle: &str, from: u64, to: u64) -> Vec<Write> {
     let Some(db) = opencode_db() else {
         return Vec::new();
     };
-    let Some(output) = super::run_with_timeout(
-        Command::new("/usr/bin/sqlite3").args([
-            "-readonly",
-            "-json",
-            &db.to_string_lossy(),
-            &writes_query(needle, from, to),
-        ]),
+    let Some(rows) = super::jev::sqlite_json_within(
+        &db,
+        &writes_query(needle, from, to),
         Duration::from_secs(3),
     ) else {
         return Vec::new();
     };
-    if !output.status.success() || output.stdout.trim_ascii().is_empty() {
-        return Vec::new();
-    }
-    serde_json::from_slice(&output.stdout).unwrap_or_default()
+    serde_json::from_value(serde_json::Value::Array(rows)).unwrap_or_default()
 }
 
 /// The database the local OpenCode server has open.
@@ -570,10 +620,10 @@ mod tests {
     fn a_urls_file_path_is_its_decoded_segments() {
         let path = |url: &str| file_path(url);
         assert_eq!(
-            path("https://h:8444/raw/2026-10-19-hex-shout2/index.html?x=1#y"),
+            path("https://h:8444/raw/hex-shout-demo/index.html?x=1#y"),
             Some(vec![
                 "raw".into(),
-                "2026-10-19-hex-shout2".into(),
+                "hex-shout-demo".into(),
                 "index.html".into()
             ])
         );
@@ -585,6 +635,60 @@ mod tests {
         assert_eq!(path("http://h/"), None);
         assert_eq!(path("http://h/.env"), None);
         assert_eq!(path("http://h/raw/../x.html"), None);
+        // Windows separators, drive-like colons, and NULs never become path segments.
+        assert_eq!(path("http://h/raw/%5C..%5Csecret.html"), None);
+        assert_eq!(path("http://h/raw/a:b.html"), None);
+        assert_eq!(path("http://h/raw/a%00b.html"), None);
+    }
+
+    #[test]
+    fn server_prefixes_stop_at_an_origin_or_path_boundary() {
+        assert!(covers_prefix(
+            "http://127.0.0.1:4000",
+            "http://127.0.0.1:4000/x.html"
+        ));
+        assert!(covers_prefix(
+            "http://127.0.0.1:4000/",
+            "http://127.0.0.1:4000"
+        ));
+        assert!(!covers_prefix(
+            "http://127.0.0.1:4000",
+            "http://127.0.0.1:40000/x.html"
+        ));
+        assert!(!covers_prefix(
+            "https://gallery.example/artifacts",
+            "https://gallery.example/artifacts-old/x.html"
+        ));
+        assert!(covers_prefix(
+            "https://gallery.example/artifacts",
+            "https://gallery.example/artifacts/x.html"
+        ));
+        assert!(covers_prefix(
+            "https://gallery.example/artifacts",
+            "https://gallery.example/artifacts?x=1"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_mapping_never_serves_through_a_symlink_outside_its_folder() {
+        let base = temp("served-escape");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        touch(&root.join("index.html"), "");
+        touch(&outside.join("secret.html"), "");
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let servers = vec![("http://127.0.0.1:4000".to_owned(), root)];
+        assert_eq!(
+            locate(
+                "http://127.0.0.1:4000/link/secret.html",
+                &base,
+                &servers,
+                &[]
+            ),
+            Served::Unknown
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// A gallery server in its own repository serves `/raw/<path>` from a folder elsewhere that
@@ -601,7 +705,7 @@ mod tests {
         touch(&artifacts.join("2026-10-19-hex/index.html"), "");
         // A session in the folder above `home` lists it before `home`'s own session does.
         let roots = vec![base.clone(), home.clone(), gallery.clone()];
-        let url = "https://studio:8444/raw/2026-10-19-hex/index.html";
+        let url = "https://gallery.example:8444/raw/2026-10-19-hex/index.html";
         assert_eq!(
             locate(url, &gallery.join("server"), &[], &roots),
             Served::Elsewhere(Page {
@@ -611,7 +715,12 @@ mod tests {
         );
         // The trailing slash is its index.html.
         assert!(matches!(
-            locate("https://studio:8444/2026-10-19-hex/", &gallery, &[], &roots),
+            locate(
+                "https://gallery.example:8444/2026-10-19-hex/",
+                &gallery,
+                &[],
+                &roots
+            ),
             Served::Elsewhere(_)
         ));
         // The server's own files and app routes are its project's.
@@ -634,10 +743,13 @@ mod tests {
             Served::Unknown
         );
         // Config maps a prefix outright.
-        let servers = vec![("https://studio:8444/raw/".to_owned(), artifacts.clone())];
+        let servers = vec![(
+            "https://gallery.example:8444/raw/".to_owned(),
+            artifacts.clone(),
+        )];
         assert_eq!(
             locate(
-                "https://studio:8444/raw/lot/iteration-2.jpg",
+                "https://gallery.example:8444/raw/lot/iteration-2.jpg",
                 &gallery,
                 &servers,
                 &[]
@@ -687,13 +799,62 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    /// A gallery server in a repository whose `artifacts` folder is a symlink to another disk:
+    /// the page is found through the symlink, is the publishing folder's (not the server's), and
+    /// names its session by the folder's `.opencode-session` however its root is spelled.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_under_a_symlinked_artifacts_folder_is_found_and_names_its_session() {
+        let base = temp("symlinked");
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        let gallery = home.join("tools/gallery");
+        std::fs::create_dir_all(&gallery).unwrap();
+        let disk = base.join("disk/artifacts");
+        touch(&disk.join("2026-01-02-demo/examples/queue/index.html"), "");
+        touch(
+            &disk.join("2026-01-02-demo/.opencode-session"),
+            "ses_signer\n",
+        );
+        std::os::unix::fs::symlink(&disk, home.join("artifacts")).unwrap();
+        let url = "https://gallery.example:8444/2026-01-02-demo/examples/queue/";
+        let artifacts = home.join("artifacts");
+        let page = Page {
+            file: artifacts.join("2026-01-02-demo/examples/queue/index.html"),
+            root: artifacts.clone(),
+        };
+        assert_eq!(
+            locate(url, &gallery, &[], &[]),
+            Served::Elsewhere(page.clone())
+        );
+        assert_eq!(marker(&page).map(|m| m.0), Some("ses_signer".into()));
+        // Config naming the folder on disk finds the same marker in a file read through the link.
+        let real_root = Page {
+            root: std::fs::canonicalize(&disk).unwrap(),
+            ..page.clone()
+        };
+        assert_eq!(marker(&real_root).map(|m| m.0), Some("ses_signer".into()));
+        // The server's own files are still its project's.
+        touch(&gallery.join("app.js"), "");
+        assert_eq!(
+            locate(
+                "https://gallery.example:8444/tools/gallery/app.js",
+                &gallery,
+                &[],
+                &[]
+            ),
+            Served::Project
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn the_call_running_when_the_file_changed_wrote_it() {
         let page = Page {
-            file: PathBuf::from("/a/lot-2026-10-20/iteration-2.jpg"),
+            file: PathBuf::from("/a/lot-demo/iteration-2.jpg"),
             root: PathBuf::from("/a"),
         };
-        assert_eq!(page.needle().as_deref(), Some("lot-2026-10-20"));
+        assert_eq!(page.needle().as_deref(), Some("lot-demo"));
         let call = |session: &str, root: &str, tool: &str, ran: u64, done: u64| Write {
             session: session.into(),
             root: Some(root.into()),
@@ -773,7 +934,7 @@ mod tests {
     fn a_server_inside_a_publishing_folder_is_content() {
         let base = temp("content");
         std::fs::create_dir_all(base.join("home/.git")).unwrap();
-        let story = base.join("home/artifacts/2026-10-20-onboarding/story");
+        let story = base.join("home/artifacts/onboarding-demo/story");
         std::fs::create_dir_all(&story).unwrap();
         assert_eq!(content_root(&story, &[]), Some(base.join("home/artifacts")));
         // The publishing folder itself is a gallery, not content.

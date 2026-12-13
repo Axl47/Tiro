@@ -6,7 +6,7 @@ use screencapturekit::stream::configuration::SCStreamConfiguration;
 
 use crate::error::Error;
 use crate::native::Target;
-use crate::plan::{Exclusions, Source, SourcePlan};
+use crate::plan::{Encoder, Exclusions, Source, SourcePlan};
 
 /// A screenshot, tightly packed RGBA.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,10 +49,19 @@ pub fn screenshot_with(
         SourcePlan {
             source: *source,
             long_edge,
+            encoder: Encoder::default(),
+            quality: crate::HEVC_QUALITY,
         },
         exclude,
     )?;
-    let config = target.configure(SCStreamConfiguration::new().with_shows_cursor(cursor));
+    let mut config = target.configure(SCStreamConfiguration::new().with_shows_cursor(cursor));
+    if matches!(source, Source::Window(_)) {
+        // Keep single-window screenshots pixel-exact 1:1 with `window.frame`
+        // rather than shrinking window + drop shadow into `window.frame`.
+        config = config
+            .with_ignores_shadows_single_window(true)
+            .map_err(|error| Error::ConfigureStream(error.to_string()))?;
+    }
     let image = SCScreenshotManager::capture_image(&target.filter, &config)
         .map_err(|error| Error::Screenshot(error.to_string()))?;
     let width = u32::try_from(image.width()).map_err(|_| Error::InvalidDimensions)?;

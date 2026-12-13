@@ -1,12 +1,12 @@
-# Install The Linux Beta
+# Install Hex On Linux
 
-The Linux beta targets x86_64 and ARM64 (aarch64) Linux: i3/X11 and compatible wlroots-based Wayland
+Hex targets x86_64 and ARM64 (aarch64) Linux: i3/X11 and compatible wlroots-based Wayland
 compositors such as Hyprland or Sway. Audio uses ALSA, including PipeWire systems
 with ALSA compatibility. Inference uses Vulkan when available and can fall back
 to the CPU. A GPU that hangs or fails while transcribing is remembered for
 its current driver, and Auto transcribes on the CPU on it until the driver
 changes. An integrated GPU slow enough to miss streaming deadlines is timed
-against the CPU once, and Auto keeps whichever is faster. General › Advanced ›
+against the CPU once, and Auto keeps whichever is faster. General ›
 **Speech engine** picks Auto, GPU, or CPU
 (`hex settings set transcription_device cpu`). The window still needs a Vulkan driver, even with CPU
 inference; `vulkan-icd-loader` alone is not a driver. Install a driver for your GPU
@@ -14,13 +14,82 @@ or a software Vulkan driver. See the Wayland requirements below.
 
 x86_64 machines need a 2013 or newer processor with AVX2 (Intel Haswell / AMD Excavator or later); on an older processor Hex shows a message and quits instead of starting.
 
-Linux opens the same window as macOS and Windows: Settings, Modes,
-and History. Meetings are macOS-only.
+An x86_64 PC below that floor (for example Ivy Bridge: AVX and F16C, but no
+AVX2) can still build from source. Set `HEX_X86_BASELINE=ivybridge` and
+`TRANSCRIBE_CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF"`
+for `./scripts/install-linux.sh`; a missing flag fails the build with the full
+value. After switching between this build and a normal one, run
+`cargo clean -p transcribe-cpp-sys` first, so ggml is configured from scratch.
+Such a build is slower on newer CPUs, is not an official release, and never
+self-updates, because every official artifact targets x86-64-v3 and would not
+start on that processor.
+
+Linux opens the same window as macOS and Windows: General, Output, History,
+Meetings, Annotate, and Labs.
 Paste on Wayland uses `wtype` where the compositor offers the virtual keyboard
 protocol (wlroots compositors, niri) and the desktop's RemoteDesktop portal
 elsewhere (KDE, GNOME). Shortcuts are general: the desktop's GlobalShortcuts portal when it has one, otherwise
 your desktop's own keybindings running `hex` commands (see
 [Shortcuts](#shortcuts)).
+
+With **Labs › Compositor shortcuts** on (`labs.compositor_shortcuts`, off by
+default), a Wayland compositor that advertises `xx_hotkey_manager_v1`
+(wayland-protocols' experimental `xx-hotkey-v1`; Hyprland 0.57 and newer)
+binds the shortcuts instead of the portal: Hex asks for exactly the keys
+Settings records, each as an unshifted keysym plus the modifiers, and the
+compositor answers `bound` or `denied` and then sends presses and releases.
+Settings shows a bound key as granted and a denied or revoked one as not
+granted; the compositor's reason goes to the log. The bindings live only as
+long as the listener's own Wayland connection, so stopping Hex releases every
+key and nothing is written to the compositor's config. Escape and mouse
+buttons stay unbound, as on the portal. Without the protocol, or with the lab
+off, the portal path above runs unchanged. Settings › Labs lists the card only
+where the compositor offers the protocol (or while it is on). The `xx-`
+namespace is experimental and will likely be renamed when it is stabilised.
+
+With **Labs › Live typing** on (`labs.live_typing`, off by default), a hotkey
+dictation's provisional words are an underlined input-method preedit in the
+focused text field and the final text is committed through
+`zwp_input_method_v2`, so it lands without the clipboard and Ctrl-V.
+`zwp_input_method_manager_v2` is a wlroots-family protocol (Sway, Hyprland,
+and other wlroots compositors); KWin and Mutter do not offer it, so KDE and
+GNOME use the paste above. Hex takes the input method when the capture
+becomes intentional (the hold threshold, or at once in Toggle) and gives the
+seat back at Finish or Cancel, including post-release processing; short taps
+and chords create none. It falls back to the paste above when the compositor
+does not offer the protocol, another input method (fcitx, ibus) holds the
+seat, the focused field has no active text input, the final text is
+multi-line, or the compositor does not answer in time. A CPU engine or a
+model that cannot stream shows no provisional words while speaking, but the
+final text still goes in through the input method. Hex checks the
+compositor's registry when the window loads: on a Wayland desktop without the
+protocol (GNOME) Settings › Labs keeps its card, disabled while off, with a
+note that this desktop offers no input method Live typing needs, and `hex labs`
+prints the same note in its list and after `hex labs on live-typing`. The
+toggle is not refused, and dictations paste normally. It has **not** been
+verified on a real compositor yet; only its unit tests and the build ran.
+
+With **Labs › Transform typed text** on (`labs.typed_text`, off by default),
+Settings › Output adds a **Typed text** section whose shortcut
+(`typed_text_hotkey`) is unbound until you record one. Pressing it while
+nothing records clears the clipboard, sends Ctrl+A and Ctrl+C to the focused
+field, runs the focused app's Output steps on the copied text, clears and
+copies again to check the field still holds that text, then sends Ctrl+V to
+replace it. Spoken formatting, spoken symbols, and filler words are
+dictation-only and do not run on typed text. It takes the clipboard for the
+job, including any paste still waiting to restore, and puts the saved
+clipboard back 500 ms after the paste unless something newer replaced it. If
+Hex could not snapshot the clipboard, the result stays on it. Without
+data-control on GNOME, text is read through `wl-paste`, the clipboard is
+cleared through `wl-copy --clear`, and a result Hex could not snapshot stays
+on the clipboard. Because it sends Ctrl+A and Ctrl+C, it is not meant for
+terminals. With **Terminal paste** on, it refuses before sending any
+key: its Ctrl+V would become Ctrl+Shift+V. Select-all replaces the whole
+field, so mixed formatting is not preserved, and on GNOME `wl-paste` may
+briefly take focus. With the lab off, Output and the listener are unchanged
+and the shortcut is not registered; `hex typed-text` runs the same job from a
+desktop keybinding, and refuses clearly when the lab is off, Terminal paste
+shortcut is on, or Hex isn't listening.
 
 For Nix/NixOS, use the [Nix guide](nix.md). Nix owns updates to that installation;
 Hex's signed updater owns only the direct-install layout below.
@@ -36,13 +105,27 @@ StatusNotifierItem host, such as Waybar, KDE, or Omarchy's bar), Hex shows a
 tray icon: click it to open the window, or use its menu: **Show Hex**,
 **Paste last dictation**, the downloaded speech models, the update once one
 is ready (**Restart to update**), **Enable / Disable Hex**, and **Quit Hex**;
-while Hex records or transcribes, the menu and tooltip say so. Without a
-tray, quit with **Quit Hex** at the bottom of the window's sidebar, the launcher's **Quit Hex** action, or `hex quit`.
+while Hex records or transcribes, the menu and tooltip say so. Hosts that draw
+theme icons, such as Plasma 6, GNOME's AppIndicator extension, and Waybar, draw
+a symbolic mark in the panel's own text color, so it stays visible on a light
+or dark panel. Plasma 6 recolors it only with icon themes that follow the color
+scheme (Breeze and Papirus do); other themes show the mark's default color.
+Plasma 5 also prefers the icon name but has no panel palette, so its color
+there is untested. Hosts that don't use theme names get Hex's pixmap: white,
+and black when the desktop's color scheme prefers light (Waybar also falls
+back to it when it can't find the name). Hex reads that setting when it
+creates the tray, so a later switch applies at the next launch, and asks a
+running Plasma session to reload icons after writing the mark.
+Without a tray, quit with **Quit Hex** at the bottom of the window's
+sidebar, the launcher's **Quit Hex** action, or `hex quit`.
 
 The window opens at 980×760 logical pixels and floats on tiling window
 managers with no window rule: it maps with its minimum size equal to its
 maximum, which sway, Hyprland, niri, and X11 managers such as i3 float, then
 drops the maximum so you can resize it down to 860×560 or up to any size.
+When the smallest connected screen can't fit 980×760 with room for a panel
+(a 1920×1080 screen at 1.6× is 1200×675), a closed window opens as large as
+fits that screen instead, never under 860×560.
 macOS and Windows open the same resizable window.
 
 Settings live in `settings.json` in Hex's data directory, the same file macOS
@@ -90,8 +173,21 @@ a reboot strands the old path) is replaced at startup by the user manager's
 current value, or dropped so Xlib uses `~/.Xauthority`. A unit started with no
 display at all (the desktop never imported its environment into systemd) adopts
 the user manager's `WAYLAND_DISPLAY`, else the newest Wayland socket of yours in
-`XDG_RUNTIME_DIR` that answers. Hyprland imports nothing by default; add this to
-its config so the service, its paste helpers, and the HUD get your session:
+`XDG_RUNTIME_DIR` that answers. One started with only Xwayland's `DISPLAY` does
+the same when `XDG_SESSION_TYPE` is `wayland` (from Hex's environment, else the
+user manager's): it takes the manager's live `WAYLAND_DISPLAY`, else the newest
+answering socket. Any other explicit session type (`x11`, `tty` from startx,
+`mir`, …) keeps its X display even when the user manager still names a nested
+compositor or another login's display, so paste keeps reaching X11 apps; only
+an absent type adopts a live manager display. Launchers (`hex`, `hex start`,
+`hex restart`) make the same decision before they write `session.env`, so the
+service and the launcher agree on the session; a launcher never adopts without
+a display, and when it would start the unit with nothing to write it still
+refuses with "Start Hex from your graphical login session". Without the
+adoption, a Wayland desktop's paste goes through XWayland, which native Wayland
+windows never see, and restoring the clipboard clears the compositor's.
+Hyprland imports nothing by default; add this to its config so the service, its
+paste helpers, and the HUD get your session:
 
 ```ini
 exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
@@ -105,7 +201,10 @@ login/logout lifecycle. Systemd restarts a crashed Hex (`Restart=on-failure`)
 without a window; after **Update**, the restarted Hex reopens the window.
 There is one Hex per user: a launch from another desktop session restarts the
 supervised unit in the new session, and refuses to take over an unsupervised
-one (quit it first).
+one (quit it first). An unsupervised Hex (no unit, as in a Flatpak) quits like
+`hex quit` when its running display connection breaks (logout, compositor
+exit), so the next session's launch starts it fresh; a display, GPU, or window
+that fails to open still leaves dictation running without the window.
 
 The socket is owner-only in Hex's data directory, with same-user peer
 credentials, versioned bounded frames, bounded queues, and I/O deadlines. It is
@@ -119,7 +218,11 @@ time, so a client's dictation and the shortcut never end each other.
 
 For development, run `cargo run --release`. `hex dictate` remains an explicit
 foreground diagnostic listener without the window or HUD and cannot coexist
-with Hex's listener. With
+with Hex's listener. Like `hex service`, it adopts the session's Wayland
+display when its shell has none, or only Xwayland's `DISPLAY` on a Wayland
+login (#756, #1506). `hex` commands reach only the
+service listener, so a foreground `hex dictate` receives none and says so at
+startup when no shortcut is bound. With
 `HEX_APPLICATION_SUPPORT_DIR` set, launches never start, stop, or restart the
 installed user unit; they forward to the Hex using that data directory or
 become it. `HEX_SYSTEMD_UNIT` names another unit for isolated tests.
@@ -168,6 +271,12 @@ sh install-linux.sh
 ~/.local/bin/hex
 ```
 
+When `wl-copy` is missing, the installer prints the commands to install the
+Wayland helpers: on Debian or Ubuntu, `sudo apt install wl-clipboard wtype`; on
+Fedora, `sudo dnf install wl-clipboard wtype`; on Arch, `sudo pacman -S --needed
+wl-clipboard wtype`. `wtype` is only needed on wlroots compositors and niri,
+where Hex uses it; GNOME and KDE paste through their RemoteDesktop portal.
+
 The installer verifies the signed release feed, exact artifact size, and
 SHA-256 before installing. It uses no root access. It creates the managed
 version layout, `~/.local/bin/hex`, a desktop launcher, and an XDG autostart
@@ -189,6 +298,8 @@ for Hex's app id `anomaly.hex`, which its windows also report. Earlier installs
 named both entries `hex.desktop`; Hex and the installer rename Hex's own.
 Its icon is `anomaly.hex`: packages install it in the hicolor theme, and a
 direct install gets it in `~/.local/share/icons/hicolor` when Hex first starts.
+The tray's symbolic mark, `anomaly.hex-symbolic.svg`, is always written there
+too, in `hicolor/scalable/apps`, because packages don't ship it.
 
 Remove the application while preserving logs and settings with:
 
@@ -197,6 +308,10 @@ curl -fsSL https://anoma.ly/hex/files/install-linux.sh | sh -s -- uninstall
 ```
 
 or, with a saved copy of the installer, `sh install-linux.sh uninstall`.
+If you use Hex's GNOME keyboard shortcuts (GNOME 46 and older), first choose
+Settings › Desktop shortcuts › **Remove** so Hex takes its entries out of
+GNOME Settings › Keyboard › Custom Shortcuts; stopping Hex leaves them in
+place.
 
 ### Upgrading from 2.3.1
 
@@ -244,10 +359,9 @@ so a package from the dev channel learns of the next stable release only.
 
 ### AUR
 
-From the next release on, the AUR package `hex-bin` installs `/usr/bin/hex`,
-the desktop entry, and the systemd user unit `hex.service`, from the same
-release executable, for `x86_64` and `aarch64`. It is not on the AUR yet. With
-an AUR helper:
+The AUR package `hex-bin` installs `/usr/bin/hex`, the desktop entry, and the
+systemd user unit `hex.service` from the release executable for `x86_64` and
+`aarch64`. With an AUR helper:
 
 ```sh
 yay -S hex-bin
@@ -324,6 +438,22 @@ on the shortcut press without pre-roll. **While dictating** can mute the default
 output through `wpctl` (PipeWire) or `pactl` (PulseAudio), or pause playing
 MPRIS media players over D-Bus, once the hold passes 300 ms, so shortcut chords
 and short taps never do; Hex restores only what it changed.
+General's **Microphone** list and `hex devices` name the sound server's
+microphones when `pactl` can list them (PipeWire's PulseAudio server or
+PulseAudio), since the sound server holds the cards and ALSA's own devices for
+them would not open. Hex opens ALSA's default device and moves its own stream
+to the microphone you picked. Without `pactl`, the list names ALSA's devices.
+A microphone saved earlier under an ALSA name stays chosen and opens as before.
+While a picked microphone won't open (or Hex's stream can't be moved to it),
+System default records and Hex keeps trying the picked one every few seconds,
+warning once rather than on every try.
+A dictation whose microphone stops mid-recording keeps the audio heard before
+the loss, as on macOS and Windows: it is transcribed, kept in History and for
+Paste last dictation, and copied instead of pasted (never with Live typing or a
+YOLO Return), since whatever stopped the microphone may have moved focus. A
+press still under the hold threshold reopens the microphone for the same press,
+and one with nothing worth keeping fails as before (#3939).
+
 Cancelling shortcut capture preserves the old binding unless the new binding
 has already been saved; listening resumes only if it was previously running.
 
@@ -352,7 +482,7 @@ only. Pick that microphone in General's **Microphone** list, or make it the
 system's default input (for example with `wpctl set-default`), so nothing
 opens the headset's microphone.
 
-General › Advanced's Bluetooth option (`avoid_bluetooth_microphone`, on by
+General › Dictation's Bluetooth option (`avoid_bluetooth_microphone`, on by
 default) helps only part of the way:
 
 - It applies only while the microphone is **System default** and the default
@@ -370,6 +500,21 @@ default) helps only part of the way:
   system default.
 
 To avoid the switch entirely, use the recommended setup above.
+
+With **Labs › AirPods direct microphone** on (`labs.airpods_direct_capture`,
+off by default), Hex captures wideband 16 kHz speech directly from paired Apple
+AirPods over Bluetooth L2CAP/DoAP without opening the hands-free `bluez_input.*`
+source, so stereo A2DP playback stays untouched while dictating. Between
+dictations the L2CAP channels stay armed with microphone streaming off, keeping
+AirPods stem media and noise-control gestures intact and capturing pre-press
+words from AirPods' hardware ring buffer on shortcut press. **System default**
+uses connected AirPods unless an external USB or FireWire microphone is the
+system default, and General › **Microphone** also lists `<Name> (AirPods Direct)`
+for explicit selection. If the AirPods refuse, cancel, or time out a microphone
+start on every retry, Hex fails that start and routes dictation to the regular
+PipeWire input for the next two minutes (or until the AirPods reconnect), so
+dictation keeps working over the hands-free profile instead of failing every
+take. Turning the lab off closes every socket and background worker immediately.
 
 ## Shortcuts
 
@@ -395,10 +540,17 @@ dictation rules:
   install replaces it); if the portal still can't find it, restart the portal with
   `systemctl --user restart xdg-desktop-portal`. Run `hex service` directly:
   a setgid wrapper such as `newgrp`, once used to grant input-device access,
-  makes the portal refuse Hex. The desktop delivers the keys to Hex, not to the
-  focused application. On GNOME and KDE Plasma, new setups dictate with Ctrl+Alt+Space,
+  makes the portal refuse Hex. The desktop delivers the shortcut's key to Hex,
+  not to the focused application, but the modifiers you hold with it (Ctrl,
+  Alt, Shift, Super) still reach that application. On GNOME and KDE Plasma, new setups dictate with Ctrl+Alt+Space,
   because GNOME keeps Alt+Space for the window menu and Plasma for KRunner; Settings warns when a shortcut uses a key GNOME
-  keeps for itself. Keys you change in GNOME Settings › Keyboard work at once,
+  keeps for itself. Apps with a menu bar that Alt opens (Electron apps such as
+  VS Code or OpenCode desktop) see Alt pressed and released alone, move focus
+  to their menu, and the paste lands there instead of the text field, while
+  Hex still logs it as pasted (#3686, the same leak as Hyprland's below). If
+  that happens, record a dictation shortcut without Alt, such as
+  Ctrl+Shift+Space, and likewise for Paste last dictation (Ctrl+Alt+V by
+  default). Keys you change in GNOME Settings › Keyboard work at once,
   and Hex's Settings and `hex status --json` show them. Annotate's shortcut (F9
   by default) sits under the dictation shortcut in General. **Disable** (General or the tray) keeps Hex disabled
   across restarts until you enable it again. On GNOME, Disable also removes
@@ -416,23 +568,26 @@ dictation rules:
   their menu, and the paste lands there instead of the message box
   (#1023). Hex still logs the
   paste as sent. Ctrl+Space or a key without modifiers works.
-  Hyprland names each shortcut `anomaly.hex:<shortcut>-<trigger>`: Hex's app
-  id, the shortcut, and the key Settings records with `+` written as `-`.
-  With the default keys these are `anomaly.hex:dictation-ALT-space` and
-  `anomaly.hex:paste-last-CTRL-ALT-v` (Annotate: `anomaly.hex:capture-F9`).
-  The name changes when you record another key in Settings, so list the
-  current names with `hyprctl globalshortcuts` while Hex runs and bind those.
-  For example:
+  Hyprland names each shortcut `anomaly.hex:<shortcut>`: `anomaly.hex:dictation`,
+  `anomaly.hex:paste-last`, `anomaly.hex:capture` (Annotate),
+  `anomaly.hex:raw-dictation` (Dictate without processing), and
+  `anomaly.hex:terminal-paste` (Labs › Terminal paste shortcut, while on).
+  The names stay the
+  same when you record another key in Settings (#1376), so a bind keeps
+  working; `hyprctl globalshortcuts` lists them while Hex runs. For example:
 
 ```lua
-hl.bind("End", hl.dsp.global("anomaly.hex:dictation-ALT-space"))
-hl.bind("F10", hl.dsp.global("anomaly.hex:paste-last-CTRL-ALT-v"))
+hl.bind("End", hl.dsp.global("anomaly.hex:dictation"))
+hl.bind("F10", hl.dsp.global("anomaly.hex:paste-last"))
 ```
 
   Traditional Hyprland configs write
-  `bind = , End, global, anomaly.hex:dictation-ALT-space`. Binds to
-  `hex:dictation` or `hex:paste-last` (names from before Hex's app id was
-  `anomaly.hex`) do nothing; replace them. Remove any `cancel-dictation`
+  `bind = , End, global, anomaly.hex:dictation`. Hex 3.3 and earlier put the
+  recorded key in the name (`anomaly.hex:dictation-ALT-space`); Hex still
+  answers those names, but only for the key recorded in Settings when the
+  bind was written, so switch them to the bare names before you record
+  another key. Binds to `hex:dictation` or `hex:paste-last` (names from
+  before Hex's app id was `anomaly.hex`) do nothing now, so replace them. Remove any `cancel-dictation`
   bind: Hex no longer has it. Hyprland 0.56's Lua binds send no release when the modifier comes
   up before the key (Alt before Z); 0.57 fixes this. On 0.56, Toggle is
   unaffected: the next press still finishes. In Hold, recording continues
@@ -442,17 +597,19 @@ hl.bind("F10", hl.dsp.global("anomaly.hex:paste-last-CTRL-ALT-v"))
   `bind = , End, exec, hex dictation start` with
   `bindr = , End, exec, hex dictation stop`, or one
   `bind = , End, exec, hex dictation toggle`. Pasting into a terminal needs
-  **Terminal paste shortcut** (Ctrl+Shift+V) unless the terminal accepts
+  **Terminal paste** (Ctrl+Shift+V) unless the terminal accepts
   Ctrl+V.
 - **Wayland without the portal** (for example Sway): nothing registers global
   shortcuts. Settings lists these commands; bind them in your desktop's own
-  keyboard configuration:
+  keyboard configuration. They reach only the listener `hex start` or
+  `hex service` runs; a foreground `hex dictate` can't receive them:
 
 ```sh
 hex dictation start     # bind to a key's press: start recording
 hex dictation stop      # bind to the same key's release: stop and transcribe
 hex dictation toggle    # one key: start, then stop and transcribe
 hex paste-last          # paste the last dictation again
+hex typed-text          # Labs › Transform typed text: replace the focused field's text
 hex dictation toggle --raw  # dictate without processing: paste the words as heard
 ```
 
@@ -469,10 +626,20 @@ GNOME 46 and older (Ubuntu 24.04) have no shortcuts portal. There, Settings ›
 Desktop shortcuts › **Add GNOME keyboard shortcuts** writes Hex's own entries
 into GNOME Settings › Keyboard › Custom Shortcuts with your shortcuts:
 `hex dictation toggle` (GNOME runs custom shortcuts on the key press only, so
-dictation toggles), `hex paste-last`, and `hex annotate toggle` while Annotate
+dictation toggles), `hex paste-last`, `hex typed-text` while Transform typed
+text is on and its shortcut is bound, and `hex annotate toggle` while Annotate
 is on. Hex removes them while it's disabled and puts them back when you enable
-it; **Remove** takes them out for good. Keys you change in GNOME Settings stay.
-Hex never touches your other custom shortcuts.
+it; **Remove** takes them out for good. Quitting, restarting, or updating Hex
+leaves them in place (they do nothing while Hex isn't running), and Hex writes
+only entries that changed. Before uninstalling Hex, choose **Remove** so its
+entries don't stay behind. Keys you change in GNOME Settings stay. Hex never
+touches your other custom shortcuts.
+
+If GNOME custom shortcuts stop firing while their commands still work from a
+terminal, and `journalctl --user` shows `gsd-media-keys` logging `Could not
+find accelerator for accel id`, GNOME's shortcut daemon is holding a stale
+key. Restart it with `pkill gsd-media-keys; systemctl --user start
+org.gnome.SettingsDaemon.MediaKeys.target`.
 
 `hex dictation stop --print` stops the same way, then waits up to 60 s and
 writes the transcript to stdout instead of pasting it, after the same
@@ -492,7 +659,8 @@ stop finishes. A shortcut press also finishes a recording a command started.
 In **Tap** mode, a **Cancel** shortcut (Escape by default) throws away the
 recording: nothing is pasted or saved, and dictations already transcribing
 still finish. On X11, Hex grabs that key only while a recording runs, so it
-works normally everywhere else. On Wayland a desktop shortcut would hold the
+works normally everywhere else; a modified Escape such as Ctrl+Escape grabs
+only that chord, so plain Escape still reaches the focused app. On Wayland a desktop shortcut would hold the
 key all the time, so Hex binds nothing; bind `hex dictation cancel` to a key in
 your desktop's keyboard shortcuts instead. `hex dictation cancel` works in any
 mode. In the Hold modes there is no cancel: every dictation finishes and pastes.
@@ -511,8 +679,8 @@ a stop sound marks the end of a retained recording (not completed transcription
 or paste), and a cancel sound acknowledges cancellation of an active capture.
 Brief taps still play the start sound, but recordings shorter than 300 ms remain
 discarded and do not play the stop sound. **Sound volume** in Settings
-offers Off, 25%, 50%, 75%, and 100%; changes save immediately without restarting
-the listener and preview the start sound unless set to Off. `hex dictate` uses
+is a slider from Off to 100%; releasing it saves without restarting the
+listener and previews the start sound unless it is at Off. `hex dictate` uses
 the same saved volume. Playback uses the default audio output through a bounded
 background worker; unavailable audio output does not prevent dictation.
 
@@ -522,13 +690,21 @@ without the window open: a Rune overlay that is a layer-shell surface on
 Wayland and an override-redirect window on X11. On a Wayland compositor without
 layer-shell (GNOME), only the pill opens on XWayland, as that X11 window with an
 empty input shape on the primary monitor; the rest of Hex, including the window
-and portal shortcuts, stays on Wayland. It needs the window's event
+and portal shortcuts, stays on Wayland. With layer-shell the compositor places
+the pill on the focused monitor at each recording's start; on X11 it opens on
+the monitor under the pointer and follows it. It needs the window's event
 loop, so it is unavailable when the window cannot start (no display or GPU)
 and in `hex dictate`. **Recording indicator** places it at the top or bottom of the
 screen, or turns it off.
 
 Insertion uses the clipboard and **Ctrl-V** for new installations. Enable
-**Terminal paste shortcut** in Settings for targets that require **Ctrl-Shift-V**.
+**Terminal paste** in Settings for targets that require **Ctrl-Shift-V**.
+Labs › Terminal paste shortcut (`hex labs on terminal-paste-shortcut`, off by
+default) adds a second dictation shortcut whose paste is always Ctrl-Shift-V,
+while the main shortcut keeps this setting. On X11 Hex grabs it like the other
+dictation shortcuts; on Wayland it needs the desktop's shortcuts portal (Hex
+asks for `anomaly.hex:terminal-paste`). There is no `hex` command for it, so
+without X11 grabs or the portal the shortcut cannot be registered.
 Existing X11 settings retain their previous Ctrl-Shift-V behavior until changed.
 The target application must accept the selected binding.
 
@@ -540,9 +716,19 @@ again from Hex until something else copies. It restores only if nothing newer
 replaced the transcript in the meantime: a later dictation, a copy, or another
 application. An empty clipboard stays empty. A larger or unreadable clipboard
 is left holding the transcript, and Hex's log says why. When automatic paste
-fails, the transcript stays on the clipboard for Ctrl+V. Nothing confirms the
-target read the paste, so a target stalled past the delay can paste the
-restored clipboard instead (see [#24](https://github.com/anomalyco/hex/issues/24)).
+fails after `wl-copy` has taken the transcript, it stays on the clipboard for
+Ctrl+V. Nothing confirms the target read the paste, so a target stalled past
+the delay can paste the restored clipboard instead (see
+[#24](https://github.com/anomalyco/hex/issues/24)).
+
+Labs › Keep dictation on clipboard (`hex labs on keep-on-clipboard`, off by
+default) leaves each ordinary dictation on the clipboard instead: the paste
+snapshots nothing and schedules no restore, and a restore an earlier paste was
+still waiting to make is dropped, so a later paste with the lab off cannot
+bring an older clipboard back. A typed-text replacement, which saved the
+clipboard before it copied the selection, and a capture's PNG still restore,
+and while the lab is off nothing changes.
+
 On Wayland, restoring needs the compositor's `ext-data-control` protocol
 (KDE Plasma 6, recent wlroots compositors) or `wlr-data-control` (wlroots
 compositors, niri, Hyprland); without either the transcript stays, and
@@ -559,16 +745,20 @@ ever overwritten.
 On GNOME, Hex pastes through the RemoteDesktop portal, and GNOME shows its
 remote-control indicator while that session is open. Hex closes it 15 seconds
 after the last paste and reopens it at the next one with the grant you
-approved, so you're asked only once.
+approved, so you're asked only once. On KDE Plasma, Hex keeps the session open
+for as long as it runs: Plasma posts a "Remote Control Started" notification
+whenever a session starts, so reopening it per paste would pop up constantly.
 
 ## Native Wayland Requirements
 
 - Export the compositor's nonempty `WAYLAND_DISPLAY` in the launch environment.
   Hex and its window (winit) select the same native backend even when XWayland's
   `DISPLAY` is also present. `XDG_SESSION_TYPE` alone does not select Wayland.
-- Install `wl-clipboard`. Hex copies each transcript, then sends Ctrl+V (or
-  Ctrl+Shift+V with terminal paste) through one of two general paths, chosen at
-  the first paste:
+- Install `wl-clipboard`. Every Wayland copy and paste runs `wl-copy`; without
+  it, Settings and `hex status` warn while the listener runs, and a dictation
+  fails naming the package to install. Hex copies each transcript, then sends
+  Ctrl+V (or Ctrl+Shift+V with terminal paste) through one of two general
+  paths, chosen at the first paste:
   - `wtype`, when the compositor offers the virtual keyboard protocol
     (`zwp_virtual_keyboard_manager_v1`; wlroots compositors and niri) and
     `wtype` is installed.
@@ -578,22 +768,31 @@ approved, so you're asked only once.
     token (`remote-desktop-token` in Hex's data folder), so it asks once. Revoke
     it in the desktop's settings.
   - With neither, the dictation fails with "Copied to the clipboard; press
-    Ctrl+V to paste" and the transcript stays on the clipboard.
+    Ctrl+V to paste" and, with `wl-copy` installed, the transcript stays on the
+    clipboard. Where the compositor offers the virtual keyboard protocol but
+    the desktop has no RemoteDesktop portal, Settings and `hex status` warn
+    that `wtype` is missing instead of offering the portal's Allow.
 
   There is no silent XWayland, direct-typing, uinput, or privileged
   input-injection fallback; the only XWayland uses besides the HUD are the
-  opt-in clipboard restore above and the opt-in floating meeting capsules
-  below. Transcript text travels on stdin, not command-line
+  opt-in clipboard restore above, the opt-in call recording controls
+  below, and the opt-in Annotate overlays below. Transcript text travels on stdin, not command-line
   arguments.
 - The overlay uses layer-shell. Without it (GNOME), only the HUD opens on
   XWayland as an override-redirect, click-through window that never takes
   focus. The meeting capsules take clicks, so there a call offer opens the
-  Meetings pane instead, unless you opt in to Labs › Floating meeting capsules
+  Meetings pane instead, unless you opt in to Labs › Call recording controls
   on GNOME (`hex labs on gnome-meeting-capsules`, off by default): the offer
   and recording capsule then float over the call on XWayland, taking clicks
   on their buttons but never keyboard focus. It works only while XWayland is
-  already running; Hex never starts it. With neither, Settings reports that the HUD is unavailable rather than
-  presenting a normal focus-taking window as an overlay.
+  already running; Hex never starts it. Annotate's capsule and ink take
+  clicks too, so a capture records with no capsule unless you opt in to Labs ›
+  Annotate on GNOME (`hex labs on gnome-annotate`, off by default): the
+  capsule and ink then float on XWayland the same way. Esc can't stop drawing
+  there, so use the capsule's pen button or let go of a held Annotate key (a
+  tap of it stops the recording). With neither, Settings reports that the HUD
+  is unavailable rather than presenting a normal focus-taking window as an
+  overlay.
 - Shortcuts come from the GlobalShortcuts portal or from your own keybindings
   for the `hex` commands ([Shortcuts](#shortcuts)). Hex reads no input devices
   and needs no `input` group membership or other device permission. If the
@@ -625,8 +824,7 @@ through `~/.local/bin/hex` also uses the activated version. The signed update
 path is implemented but still awaiting a complete cross-version validation on
 the supported Arch/i3 host.
 
-See [`plans/linux.md`](plans/linux.md) for the engineering contract and remaining
-validation work. The native Wayland implementation builds on the feature
+The native Wayland implementation builds on the feature
 proposed in [PR #28](https://github.com/anomalyco/hex/pull/28), with separate
 input-state, lifecycle, and paste regression coverage. Physical device,
 compositor, and target-application smoke tests remain necessary before a release.

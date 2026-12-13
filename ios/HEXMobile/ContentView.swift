@@ -1,3 +1,4 @@
+import StoreKit
 import SwiftUI
 import UIKit
 
@@ -6,7 +7,7 @@ private struct AppRecordingClockLabel: View {
 
     var body: some View {
         Text(HexTheme.formatClock(TimeInterval(dictation.recordingWholeSeconds)))
-            .font(.system(size: 13, weight: .medium))
+            .font(.subheadline.weight(.medium))
             .monospacedDigit()
             .foregroundStyle(HexTheme.textBase)
     }
@@ -17,7 +18,7 @@ private struct AppWarmRemainingLabel: View {
 
     var body: some View {
         Text(dictation.keyboardSessionDisplayRemaining)
-            .font(.system(size: 13, weight: .medium))
+            .font(.subheadline.weight(.medium))
             .monospacedDigit()
             .foregroundStyle(HexTheme.textMuted)
     }
@@ -34,27 +35,38 @@ struct ContentView: View {
     }
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.requestReview) private var requestReview
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Bindable var dictation: DictationController
     @Binding var openedFromKeyboard: Bool
     @Binding var showSetup: Bool
+    /// A settings page the keyboard asked for (`KeyboardLaunchRequest.translationSettings`).
+    var openPage: Binding<SettingsPage?> = .constant(nil)
+    /// Goes up by one at each Open Hex from the keyboard's Hex key menu
+    /// (`KeyboardLaunchRequest.home`): Settings closes back to Home.
+    var homeRequests = 0
     @State private var setupMonitor = KeyboardSetupMonitor()
-    @State private var practiceText = ""
-    @State private var showReturnAppsEditor = false
-    @FocusState private var practiceFocused: Bool
+    @State private var keyboardSpeech = KeyboardSpeechPreparation()
+    @State private var onboardingPage = OnboardingProgress.launchPage
+    @State private var settingsPath = SettingsSnapshotFixture.initialPath
+    /// Settings › Dictation opened from the speech model card: it starts at that card's row.
+    @State private var dictationOpensAtSpeechModel = false
+    @State private var showAcknowledgements = false
+    /// What's new, open over Home: once after an update (WhatsNew), or from its row.
+    @State private var whatsNew: WhatsNewRelease?
+    /// Whether Hex went to the background, so only a real return starts the keyboard's check over.
+    @State private var keyboardCheckWasInBackground = false
 
-    private static let stageWellHeight: CGFloat = 48
-    private static let stageControlHeight: CGFloat = 36
+    @ScaledMetric(relativeTo: .title3) private var headerMarkSize: CGFloat = 22
+    @ScaledMetric(relativeTo: .body) private var stageWellHeight: CGFloat = 52
+    @ScaledMetric(relativeTo: .body) private var stageControlHeight: CGFloat = 40
     private static let stageInset: CGFloat = 6
-    private static let stageCancelWidth: CGFloat = 36
-    private static let stageDoneWidth: CGFloat = 70
-
-    private static var autoFocusPracticeField: Bool {
-        let args = ProcessInfo.processInfo.arguments
-        guard let idx = args.firstIndex(of: "--snap-state"), idx + 1 < args.count else { return false }
-        return args[idx + 1].hasPrefix("hosted-keyboard")
-    }
+    @ScaledMetric(relativeTo: .body) private var stageCancelWidth: CGFloat = 40
+    @ScaledMetric(relativeTo: .body) private var stageDoneWidth: CGFloat = 78
+    @ScaledMetric(relativeTo: .body) private var stageIdleWidth: CGFloat = 108
+    @ScaledMetric(relativeTo: .body) private var stageSetupWidth: CGFloat = 102
 
     private static var simulatesHomeButtonDevice: Bool {
         let args = ProcessInfo.processInfo.arguments
@@ -70,13 +82,44 @@ struct ContentView: View {
             if openedFromKeyboard {
                 keyboardHandoffView
                     .transition(.opacity)
+            } else if onboardingPage != nil {
+                OnboardingView(dictation: dictation, monitor: setupMonitor, keyboardSpeech: keyboardSpeech, page: $onboardingPage)
+                    .transition(.opacity)
             } else {
                 standaloneView
                     .transition(.opacity)
             }
         }
         .preferredColorScheme(.dark)
+        .background {
+            // Translate what I say's session before iOS 26 (TranslationSessionHost).
+            if #available(iOS 26.0, *) {
+                EmptyView()
+            } else {
+                TranslationSessionHostView()
+            }
+        }
+        .task { keyboardSpeech.start { dictation.engine } }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                keyboardCheckWasInBackground = true
+            case .active:
+                // Only after a real background trip: an alert, Face ID or Control Center goes
+                // inactive and back without suspending anything, and launch starts active. The
+                // app's own preparation resumes in HEXMobileApp, which tracks it the same way.
+                if keyboardCheckWasInBackground {
+                    keyboardCheckWasInBackground = false
+                    keyboardSpeech.resumeOnForeground { dictation.engine }
+                }
+                // Opened from a keyboard handing its dictations to Hex: check again whether it must.
+                keyboardSpeech.recheckKeyboardHandoff { dictation.engine }
+            default:
+                break
+            }
+        }
         .animation(HexMotion.reducedFade, value: openedFromKeyboard)
+        .animation(HexMotion.reducedFade, value: onboardingPage == nil)
     }
 
     private var appStageMode: AppStageMode {
@@ -122,10 +165,9 @@ struct ContentView: View {
         }
     }
 
-    private var setupComplete: Bool {
-        setupMonitor.keyboardReady
-            && setupMonitor.microphone == .granted
-            && dictation.isModelReady
+    private var setupStepsLeft: Int {
+        // The Hex key's own model counts: Ready means dictation works in other apps.
+        setupMonitor.stepsLeft(modelReady: dictation.isModelReady && keyboardSpeech.isReady)
     }
 
     private var hasTranscript: Bool {
@@ -135,52 +177,317 @@ struct ContentView: View {
     // MARK: - Standalone App
 
     private var standaloneView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                headerRow
-
-                if showSetup || !setupComplete {
-                    KeyboardSetupCard(dictation: dictation, monitor: setupMonitor)
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+        NavigationStack(path: $settingsPath) {
+            homeView
+                .navigationTitle("Hex")
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: SettingsPage.self) { page in
+                    settingsPage(page)
                 }
-
-                stageBar
-
-                if hasTranscript {
-                    transcriptCard
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                }
-
-                if case .failed(let message) = dictation.phase {
-                    errorBanner(message)
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                }
-
-                settingsCard
-                ExperimentsCard()
-                practiceField
+        }
+        .onChange(of: openPage.wrappedValue, initial: true) { _, page in
+            guard let page else { return }
+            settingsPath = [page]
+            openPage.wrappedValue = nil
+        }
+        .onChange(of: homeRequests) { _, _ in
+            settingsPath = []
+        }
+        .tint(HexTheme.textBase)
+        .sheet(isPresented: $showSetup) {
+            SetupSheet(dictation: dictation, monitor: setupMonitor, keyboardSpeech: keyboardSpeech)
+        }
+        .sheet(item: $whatsNew) { release in
+            WhatsNewSheet(release: release)
+        }
+        // A moment after Home comes to the front, so a link that opened Hex (the keyboard, a
+        // words file) has arrived first; then only over Home itself, with nothing being dictated.
+        .task(id: scenePhase) {
+            guard scenePhase == .active, WhatsNew.dueAtLaunch != nil, !WhatsNew.shownThisLaunch else { return }
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let release = WhatsNew.shows(WhatsNew.dueAtLaunch, at: whatsNewMoment) else { return }
+            showWhatsNew(release)
+        }
+        // Gently invoke Apple's native StoreKit review sheet only in the container app,
+        // after setup is complete and >= 10 successful dictations, yielding to What's new.
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            let version = ReviewPrompt.currentAppVersion
+            guard ReviewPrompt.shouldPrompt(
+                dictationCount: dictation.keyboardBridge.successfulDictationCount,
+                currentVersion: version,
+                at: reviewPromptMoment
+            ) else { return }
+            ReviewPrompt.recordPrompted(version: version)
+            requestReview()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                setupMonitor.refresh()
             }
-            .frame(maxWidth: 500)
-            .padding(.horizontal, 20)
+        }
+        // While Home or its setup sheet shows, once a second: what changes with Hex still in
+        // front (the keyboard's Allow Paste flag, keyboards added from Settings beside it in
+        // Split View) has no notification of its own.
+        .task(id: setupIsShowing) {
+            while setupIsShowing, !Task.isCancelled {
+                setupMonitor.refresh()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        .onChange(of: settingsPath) { _, path in
+            if path.isEmpty { dictationOpensAtSpeechModel = false }
+        }
+    }
+
+    private var whatsNewMoment: WhatsNewMoment {
+        let busy: Set<AppStageMode> = [.recording, .transcribing, .permission]
+        return WhatsNewMoment(
+            openedByLink: WhatsNew.openedByLink,
+            shownThisLaunch: WhatsNew.shownThisLaunch,
+            setupSheet: showSetup,
+            settingsPage: !settingsPath.isEmpty,
+            presenting: whatsNew != nil || WhatsNew.somethingIsPresented,
+            dictationBusy: busy.contains(appStageMode),
+            active: scenePhase == .active
+        )
+    }
+
+    private var reviewPromptMoment: ReviewPromptMoment {
+        let busy: Set<AppStageMode> = [.recording, .transcribing, .preparing, .permission]
+        return ReviewPromptMoment(
+            openedByLink: WhatsNew.openedByLink,
+            setupComplete: onboardingPage == nil && setupStepsLeft == 0,
+            setupSheet: showSetup,
+            settingsPage: !settingsPath.isEmpty,
+            presenting: whatsNew != nil || showAcknowledgements || WhatsNew.somethingIsPresented,
+            dictationBusy: busy.contains(appStageMode),
+            active: scenePhase == .active,
+            isSnapshot: OnboardingFixture.isSnapshot && !ReviewPrompt.snapshotShows
+        )
+    }
+
+    /// Marked seen as it shows, from the launch or the row.
+    private func showWhatsNew(_ release: WhatsNewRelease) {
+        WhatsNew.shownThisLaunch = true
+        if !OnboardingFixture.isSnapshot { WhatsNew.markSeen(release) }
+        whatsNew = release
+    }
+
+    private var setupIsShowing: Bool {
+        scenePhase == .active && (settingsPath.isEmpty || showSetup)
+    }
+
+    /// Fits one screen: the header (with its status), Dictate, and the four pages. A wide
+    /// window puts dictation on the left and the pages on the right.
+    private var homeView: some View {
+        ScrollView {
+            Group {
+                if sizeClass == .regular {
+                    HStack(alignment: .top, spacing: HexTheme.pageMargin) {
+                        homeDictationColumn
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        homeLinksColumn
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 16) {
+                        homeDictationColumn
+                        homeLinksColumn
+                            .padding(.top, 8)
+                    }
+                    .frame(maxWidth: HexLayout.compactColumn)
+                }
+            }
+            .padding(.horizontal, HexTheme.pageMargin)
             .padding(.top, 14)
             .padding(.bottom, 28)
             .frame(maxWidth: .infinity)
             .animation(HexMotion.stageAnimation(reduceMotion: reduceMotion), value: appStageMode)
             .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: dictation.keyboardSessionEnabled)
             .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: hasTranscript)
-            .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: setupComplete)
+            .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: setupStepsLeft)
+            .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: setupMonitor.needsAllowPasteSetting)
         }
+        .scrollBounceBehavior(.basedOnSize)
         .scrollDismissesKeyboard(.interactively)
-        .task {
-            while !Task.isCancelled {
-                setupMonitor.refresh()
-                try? await Task.sleep(for: .seconds(1))
+        .defaultScrollAnchor(SettingsSnapshotFixture.scrollsToEnd ? .bottom : .top)
+        .background(HexTheme.bgDeep.ignoresSafeArea())
+    }
+
+    /// Home's dictation column: the header and its status, Dictate, then the transcript,
+    /// notices and the speech model's cards.
+    private var homeDictationColumn: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            headerRow
+
+            stageBar
+
+            if hasTranscript {
+                transcriptCard
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            }
+
+            if case .failed(let message) = dictation.phase {
+                // Beside Use English, without "Try English.", which the button says.
+                errorBanner(
+                    dictation.languageOffer == nil ? message : dictation.languageOfferLine ?? message,
+                    offer: dictation.languageOffer
+                )
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            } else if let notice = dictation.languageNotice {
+                noticeBanner(notice)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            }
+
+            // Settings › Dictation › Model: Multilingual: its download or load, beside dictation.
+            MultilingualModelStatus(
+                download: dictation.multilingualDownload,
+                retry: { dictation.retryMultilingualParakeet() },
+                turnOff: { dictation.turnOffMultilingualParakeet() },
+                useMobileData: { dictation.useMobileDataForMultilingualParakeet() }
+            )
+
+            SpeechModelHomeCard(download: KeyboardParakeetDownload.shared, open: {
+                dictationOpensAtSpeechModel = true
+                settingsPath = [.dictation]
+            })
+
+            if setupMonitor.needsAllowPasteSetting {
+                AllowPasteBanner(
+                    openSettings: {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        }
+                    },
+                    dismiss: { setupMonitor.dismissAllowPasteSetting() }
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                setupMonitor.refresh()
+    }
+
+    /// A wide window's other column: the four pages and the links below them.
+    private var homeLinksColumn: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsCard {
+                ForEach(Array(SettingsPage.allCases.enumerated()), id: \.element) { index, page in
+                    if index > 0 {
+                        SettingsDivider(leading: 50)
+                    }
+                    NavigationLink(value: page) {
+                        SettingsLinkLabel(title: page.title, icon: page.icon)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+
+            SettingsCard {
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        openURL(url)
+                    }
+                } label: {
+                    SettingsLinkLabel(title: String(localized: "iOS Settings"), icon: "gearshape", trailingIcon: "arrow.up.right")
+                }
+                .buttonStyle(.plain)
+
+                SettingsDivider(leading: 50)
+
+                Button {
+                    OnboardingProgress.save(.setup)
+                    onboardingPage = .setup
+                } label: {
+                    SettingsLinkLabel(title: String(localized: "Run setup again"), icon: "arrow.counterclockwise")
+                }
+                .buttonStyle(.plain)
+
+                if let release = WhatsNew.current {
+                    SettingsDivider(leading: 50)
+
+                    Button {
+                        showWhatsNew(release)
+                    } label: {
+                        SettingsLinkLabel(title: String(localized: "What's new"), icon: "newspaper")
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // The privacy policy link App Review 5.1.1(i) asks for, with support and the
+            // licence notices.
+            SettingsCard {
+                Button {
+                    SafariSheet.present(HexLinks.privacyPolicy)
+                } label: {
+                    SettingsLinkLabel(title: String(localized: "Privacy policy"), icon: "hand.raised", trailingIcon: "arrow.up.right")
+                }
+                .buttonStyle(.plain)
+
+                SettingsDivider(leading: 50)
+
+                Button {
+                    SafariSheet.present(HexLinks.support)
+                } label: {
+                    SettingsLinkLabel(title: String(localized: "Support"), icon: "questionmark.circle", trailingIcon: "arrow.up.right")
+                }
+                .buttonStyle(.plain)
+
+                // Absent in a build without a report key (FeedbackRow).
+                FeedbackRow(screen: "Home", dictation: dictation, divider: true)
+
+                SettingsDivider(leading: 50)
+
+                Button {
+                    openURL(HexLinks.appStoreReview)
+                } label: {
+                    SettingsLinkLabel(title: String(localized: "Rate Hex on the App Store"), icon: "star", trailingIcon: "arrow.up.right")
+                }
+                .buttonStyle(.plain)
+
+                SettingsDivider(leading: 50)
+
+                // Desktop Hex, beside the App Store row, so iPhone users find the Mac,
+                // Windows and Linux app and its Meetings.
+                Button {
+                    openURL(HexLinks.site)
+                } label: {
+                    SettingsLinkLabel(title: String(localized: "Hex for Mac, Windows & Linux"), icon: "desktopcomputer", trailingIcon: "arrow.up.right")
+                }
+                .buttonStyle(.plain)
+
+                SettingsDivider(leading: 50)
+
+                Button {
+                    showAcknowledgements = true
+                } label: {
+                    SettingsLinkLabel(title: String(localized: "Acknowledgements"), icon: "doc.text")
+                }
+                .buttonStyle(.plain)
+                .sheet(isPresented: $showAcknowledgements) {
+                    AcknowledgementsView()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func settingsPage(_ page: SettingsPage) -> some View {
+        switch page {
+        case .dictation:
+            DictationSettingsPage(dictation: dictation, opensAtSpeechModel: dictationOpensAtSpeechModel)
+        case .keyboard:
+            KeyboardSettingsPage(
+                fullAccessOn: setupMonitor.fullAccessOn,
+                needsAllowPasteSetting: setupMonitor.needsAllowPasteSetting,
+                onDismissAllowPasteSetting: { setupMonitor.dismissAllowPasteSetting() }
+            )
+        case .privacy:
+            PrivacySettingsPage()
+        case .experiments:
+            ExperimentsSettingsPage()
         }
     }
 
@@ -189,33 +496,40 @@ struct ContentView: View {
         let showWarmPill = appStageMode != .recording
             && appStageMode != .transcribing
             && dictation.keyboardSessionEnabled
+        let showSetupStatus = !showRecordingPill && !showWarmPill
 
         return HStack(alignment: .center, spacing: 9) {
             HexMarkView(
-                size: 20,
+                size: headerMarkSize,
                 color: showRecordingPill ? HexTheme.warmPearl : HexTheme.textBase
             )
 
             Text("Hex")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.title3.weight(.semibold))
                 .tracking(-0.2)
                 .foregroundStyle(HexTheme.textBase)
 
             Spacer()
 
             ZStack(alignment: .trailing) {
+                SetupStatusRow(stepsLeft: setupStepsLeft) {
+                    showSetup = true
+                }
+                .hexTrayReveal(showSetupStatus, reduceMotion: reduceMotion, offsetY: 2)
+
                 HStack(spacing: 6) {
                     HexStatusDot(color: HexTheme.danger, size: 6.5)
                     AppRecordingClockLabel(dictation: dictation)
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 28)
+                .padding(.vertical, 4)
+                .frame(minHeight: 28)
                 .background(Color.white.opacity(0.07), in: Capsule())
                 .hexTrayReveal(showRecordingPill, reduceMotion: reduceMotion, offsetY: 2)
 
                 Button {
                     withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
-                        dictation.endWarmSession()
+                        dictation.turnOffWarmSession()
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -223,15 +537,16 @@ struct ContentView: View {
                         AppWarmRemainingLabel(dictation: dictation)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 28)
+                    .padding(.vertical, 4)
+                    .frame(minHeight: 28)
                     .background(Color.white.opacity(0.07), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("End warm microphone session")
+                .accessibilityLabel("Turn off warm mic")
                 .hexTrayReveal(showWarmPill, reduceMotion: reduceMotion, offsetY: 2)
             }
         }
-        .frame(height: 30)
+        .frame(minHeight: 32)
     }
 
     private var stageBar: some View {
@@ -241,13 +556,13 @@ struct ContentView: View {
         let showIdleTrigger = mode == .idle || mode == .failed
         let showPreparing = mode == .preparing
         let showPermission = mode == .permission
-        let idleWidth: CGFloat = (dictation.phase == .modelRequired || mode == .failed) ? 90 : 96
+        let idleWidth: CGFloat = (dictation.phase == .modelRequired || mode == .failed) ? stageSetupWidth : stageIdleWidth
 
         let leadInset: Float = showRecordingControls
-            ? Float(Self.stageInset + Self.stageCancelWidth + 6)
+            ? Float(Self.stageInset + stageCancelWidth + 6)
             : 0.0
         let trailInset: Float = if showRecordingControls {
-            Float(Self.stageInset + Self.stageDoneWidth + 6)
+            Float(Self.stageInset + stageDoneWidth + 6)
         } else if showIdleTrigger {
             Float(Self.stageInset + idleWidth + 6)
         } else {
@@ -275,11 +590,11 @@ struct ContentView: View {
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(HexTheme.textMuted)
-                        .frame(width: Self.stageCancelWidth, height: Self.stageControlHeight)
+                        .frame(width: stageCancelWidth, height: stageControlHeight)
                         .background(Color.white.opacity(0.085), in: Circle())
-                        .frame(minWidth: 44, minHeight: Self.stageWellHeight, alignment: .leading)
+                        .frame(minWidth: 44, minHeight: stageWellHeight, alignment: .leading)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -300,11 +615,13 @@ struct ContentView: View {
                     }
                 } label: {
                     Text("Done")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .foregroundStyle(HexTheme.textBase)
-                        .frame(width: Self.stageDoneWidth, height: Self.stageControlHeight)
+                        .frame(width: stageDoneWidth, height: stageControlHeight)
                         .background(Color.white.opacity(0.15), in: Capsule())
-                        .frame(minHeight: Self.stageWellHeight, alignment: .trailing)
+                        .frame(minHeight: stageWellHeight, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -319,9 +636,12 @@ struct ContentView: View {
             .padding(.horizontal, Self.stageInset)
 
             HStack(spacing: 12) {
-                Text("Preparing model…")
-                    .font(.system(size: 13, weight: .medium))
+                Text(dictation.modelPreparation.detail)
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(HexTheme.textMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .layoutPriority(1)
                 ProgressView(value: dictation.modelPreparation.fractionCompleted)
                     .tint(HexTheme.textBase)
             }
@@ -329,7 +649,7 @@ struct ContentView: View {
             .hexControlReveal(showPreparing, reduceMotion: reduceMotion, scale: 0.96, blur: 2.0)
 
             Text("Allow microphone access…")
-                .font(.system(size: 13, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(HexTheme.textMuted)
                 .hexControlReveal(showPermission, reduceMotion: reduceMotion, scale: 0.96, blur: 2.0)
 
@@ -342,13 +662,17 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                     HStack(spacing: 6) {
                         Image(systemName: primaryActionIcon)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(HexTheme.textMuted)
                         Text(primaryActionLabel)
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.body.weight(.medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(HexTheme.textBase)
                     }
-                    .frame(width: idleWidth, height: Self.stageControlHeight)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: idleWidth)
+                    .frame(height: stageControlHeight)
                     .background(Color.white.opacity(0.09), in: Capsule())
                 }
                 .padding(.horizontal, Self.stageInset)
@@ -364,14 +688,14 @@ struct ContentView: View {
                 anchor: .trailing
             )
         }
-        .frame(height: Self.stageWellHeight)
+        .frame(height: stageWellHeight)
         .clipShape(Capsule())
     }
 
     private var transcriptCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(dictation.transcript)
-                .font(.system(size: 17))
+                .font(.body)
                 .lineSpacing(3)
                 .foregroundStyle(HexTheme.textBase)
                 .textSelection(.enabled)
@@ -380,13 +704,14 @@ struct ContentView: View {
             HStack(spacing: 6) {
                 Spacer()
 
-                Button(dictation.copied ? "Copied" : "Copy") {
+                Button(dictation.copied ? String(localized: "Copied") : String(localized: "Copy")) {
                     dictation.copyTranscript()
                 }
-                .font(.system(size: 13, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(dictation.copied ? HexTheme.success : HexTheme.textBase)
                 .padding(.horizontal, 12)
-                .frame(height: 28)
+                .padding(.vertical, 4)
+                .frame(minHeight: 30)
                 .background(Color.white.opacity(0.09), in: Capsule())
 
                 Button("Clear") {
@@ -394,10 +719,11 @@ struct ContentView: View {
                         dictation.clearTranscript()
                     }
                 }
-                .font(.system(size: 13, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(HexTheme.textMuted)
                 .padding(.horizontal, 12)
-                .frame(height: 28)
+                .padding(.vertical, 4)
+                .frame(minHeight: 30)
                 .background(Color.white.opacity(0.055), in: Capsule())
             }
             .buttonStyle(.plain)
@@ -407,156 +733,6 @@ struct ContentView: View {
             HexTheme.bgBase,
             in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous)
         )
-    }
-
-    private var settingsCard: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                rowTitle("Keep mic warm")
-                Spacer(minLength: 8)
-                compactSegments(
-                    items: WarmSessionDuration.allCases,
-                    selected: dictation.warmDuration,
-                    label: \.shortLabel,
-                    onSelect: { duration in
-                        withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
-                            dictation.selectWarmDuration(duration)
-                        }
-                    }
-                )
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 50)
-
-            rowDivider
-
-            HStack(spacing: 12) {
-                rowTitle("Style")
-                Spacer(minLength: 8)
-                Menu {
-                    ForEach(DictationStyle.allCases, id: \.self) { candidate in
-                        Button {
-                            dictation.setStyle(candidate)
-                        } label: {
-                            if dictation.style == candidate {
-                                Label(candidate.label, systemImage: "checkmark")
-                            } else {
-                                Text(candidate.label)
-                            }
-                        }
-                    }
-                } label: {
-                    menuValueLabel(dictation.style.label)
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 48)
-
-            rowDivider
-
-            HStack(spacing: 12) {
-                rowTitle("Return to")
-                Spacer(minLength: 8)
-                Menu {
-                    Button {
-                        dictation.setReturnAppID(nil)
-                    } label: {
-                        if dictation.returnAppID == nil {
-                            Label("Swipe back", systemImage: "checkmark")
-                        } else {
-                            Text("Swipe back")
-                        }
-                    }
-
-                    Divider()
-
-                    ForEach(dictation.quickReturnApps) { app in
-                        Button {
-                            dictation.setReturnAppID(app.id)
-                        } label: {
-                            if dictation.returnAppID == app.id {
-                                Label(app.name, systemImage: "checkmark")
-                            } else {
-                                Text(app.name)
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    Button("Edit apps…") { showReturnAppsEditor = true }
-                } label: {
-                    menuValueLabel(dictation.selectedReturnApp?.name ?? "Swipe back")
-                }
-            }
-            .sheet(isPresented: $showReturnAppsEditor) {
-                ReturnAppsSheet(
-                    chosen: dictation.quickReturnApps,
-                    onSave: dictation.setQuickReturnApps
-                )
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 48)
-
-            rowDivider
-
-            Toggle(
-                isOn: Binding(
-                    get: { dictation.allowBluetoothMic },
-                    set: { dictation.setAllowBluetoothMic($0) }
-                )
-            ) {
-                rowTitle("Bluetooth microphone")
-            }
-            .tint(HexTheme.success)
-            .padding(.horizontal, 16)
-            .frame(minHeight: 48)
-
-            rowDivider
-
-            Button {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    openURL(url)
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    rowTitle("Keyboard settings")
-                    Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(HexTheme.textMuted)
-                }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 48)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .background(
-            HexTheme.bgBase,
-            in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous)
-        )
-    }
-
-    private var practiceField: some View {
-        TextField("Test keyboard…", text: $practiceText, axis: .vertical)
-            .font(.system(size: 15))
-            .foregroundStyle(HexTheme.textBase)
-            .focused($practiceFocused)
-            .lineLimit(1...4)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-            .background(
-                HexTheme.bgBase,
-                in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous)
-            )
-            .onAppear {
-                if Self.autoFocusPracticeField {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        practiceFocused = true
-                    }
-                }
-            }
     }
 
     // MARK: - Cold-Start Handoff Screen (unified bar + home-indicator swipe cue)
@@ -572,16 +748,7 @@ struct ContentView: View {
             let showFailedRetry = mode == .failed
             let showPreparing = mode == .preparing
             let status = handoffStatusLine
-            let isAutoReturning: Bool = {
-                switch dictation.autoReturnState {
-                case .attempting, .succeeded:
-                    return true
-                case .idle, .swipeFallback:
-                    return false
-                }
-            }()
-            let showReturnChips = (showRecordingControls || dictation.keyboardSessionEnabled) && !isAutoReturning
-            let showHomeSwipeCue = hasHomeIndicator && showReturnChips
+            let showHomeSwipeCue = hasHomeIndicator && (showRecordingControls || dictation.keyboardSessionEnabled)
 
             let handoffWellHeight: CGFloat = 52
             let handoffControlHeight: CGFloat = 38
@@ -599,12 +766,12 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     HStack(alignment: .center, spacing: 9) {
                         HexMarkView(
-                            size: 20,
+                            size: headerMarkSize,
                             color: showRecordingControls ? HexTheme.warmPearl : HexTheme.textBase
                         )
 
                         Text("Hex")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.title3.weight(.semibold))
                             .tracking(-0.2)
                             .foregroundStyle(HexTheme.textBase)
 
@@ -613,10 +780,11 @@ struct ContentView: View {
                         Button("Settings") {
                             openedFromKeyboard = false
                         }
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(HexTheme.textMuted)
                         .padding(.horizontal, 12)
-                        .frame(height: 30)
+                        .padding(.vertical, 4)
+                        .frame(minHeight: 30)
                         .background(Color.white.opacity(0.07), in: Capsule())
                         .buttonStyle(.plain)
                     }
@@ -631,12 +799,13 @@ struct ContentView: View {
                                 AppRecordingClockLabel(dictation: dictation)
                             }
                             .padding(.horizontal, 11)
-                            .frame(height: 26)
+                            .padding(.vertical, 4)
+                            .frame(minHeight: 28)
                             .background(Color.white.opacity(0.06), in: Capsule())
                             .hexTrayReveal(showRecordingControls, reduceMotion: reduceMotion, offsetY: 2)
 
                             Text(status ?? " ")
-                                .font(.system(size: 15, weight: .medium))
+                                .font(.body.weight(.medium))
                                 .foregroundStyle(HexTheme.textMuted)
                                 .multilineTextAlignment(.center)
                                 .lineLimit(2)
@@ -664,7 +833,7 @@ struct ContentView: View {
                                         }
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 13, weight: .semibold))
+                                            .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(HexTheme.textMuted)
                                             .frame(width: handoffCancelWidth, height: handoffControlHeight)
                                             .background(Color.white.opacity(0.085), in: Circle())
@@ -689,7 +858,9 @@ struct ContentView: View {
                                         }
                                     } label: {
                                         Text("Done")
-                                            .font(.system(size: 15, weight: .semibold))
+                                            .font(.body.weight(.semibold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
                                             .foregroundStyle(HexTheme.textBase)
                                             .frame(width: handoffDoneWidth, height: handoffControlHeight)
                                             .background(Color.white.opacity(0.15), in: Capsule())
@@ -723,10 +894,11 @@ struct ContentView: View {
                                         dictation.prepareModel()
                                     }
                                 }
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.body.weight(.semibold))
                                 .foregroundStyle(HexTheme.textBase)
                                 .padding(.horizontal, 18)
-                                .frame(height: 36)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 38)
                                 .background(Color.white.opacity(0.15), in: Capsule())
                                 .buttonStyle(.plain)
                                 .hexControlReveal(showFailedRetry, reduceMotion: reduceMotion, scale: 0.94, blur: 2.5)
@@ -738,38 +910,9 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity)
 
                     Spacer()
-
-                    // Quiet app quick-jump strip comfortably above the bottom gesture zone
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(dictation.quickReturnApps) { app in
-                                let isSelected = dictation.returnAppID == app.id
-                                Button {
-                                    dictation.returnToHostApp(app, remember: true)
-                                } label: {
-                                    Text(app.name)
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(isSelected ? HexTheme.textBase : HexTheme.textMuted)
-                                        .padding(.horizontal, 12)
-                                        .frame(height: 32)
-                                        .background(
-                                            Color.white.opacity(isSelected ? 0.15 : 0.075),
-                                            in: Capsule()
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 20)
-                    }
-                    .hexScrollEdgeEffectHidden()
-                    .hexHorizontalEdgeFade(leading: 16, trailing: 20)
-                    .padding(.horizontal, -20)
-                    .padding(.bottom, hasHomeIndicator ? 28 : 12)
-                    .hexControlReveal(showReturnChips, reduceMotion: reduceMotion, scale: 0.97, blur: 2.5)
                 }
                 .frame(maxWidth: 500)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, HexTheme.pageMargin)
                 .padding(.top, 14)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -778,7 +921,7 @@ struct ContentView: View {
                 if hasHomeIndicator {
                     VStack(spacing: 3) {
                         Text("Swipe bar to return")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.caption.weight(.medium))
                             .tracking(0.1)
                             .foregroundStyle(HexTheme.textFaint)
                             .opacity(showHomeSwipeCue ? 1 : 0)
@@ -791,7 +934,6 @@ struct ContentView: View {
                 }
             }
             .animation(HexMotion.stageAnimation(reduceMotion: reduceMotion), value: mode)
-            .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: showReturnChips)
             .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: showHomeSwipeCue)
         }
         .persistentSystemOverlays(.hidden)
@@ -799,77 +941,29 @@ struct ContentView: View {
 
     // MARK: - Pieces
 
-    private func rowTitle(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 15, weight: .regular))
-            .foregroundStyle(HexTheme.textBase)
-    }
-
-    private var rowDivider: some View {
-        Rectangle()
-            .fill(HexTheme.borderWeak)
-            .frame(height: 0.5)
-            .padding(.leading, 16)
-    }
-
-    private func menuValueLabel(_ value: String) -> some View {
-        HStack(spacing: 5) {
-            Text(value)
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(HexTheme.textMuted)
-            Image(systemName: "chevron.up.chevron.down")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(HexTheme.textMuted)
-        }
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
-    }
-
-    private func compactSegments<Item: Hashable>(
-        items: [Item],
-        selected: Item,
-        label: KeyPath<Item, String>,
-        onSelect: @escaping (Item) -> Void
-    ) -> some View {
-        HStack(spacing: 2) {
-            ForEach(items, id: \.self) { item in
-                let isSelected = item == selected
-                Button {
-                    onSelect(item)
-                } label: {
-                    Text(item[keyPath: label])
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(isSelected ? HexTheme.textBase : HexTheme.textMuted)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(
-                            isSelected ? Color.white.opacity(0.14) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .padding(2)
-        .background(
-            Color.white.opacity(0.055),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-        )
-    }
-
-    private func errorBanner(_ message: String) -> some View {
+    /// `offer`: a language (BCP 47) that works here, when the one chosen doesn't yet.
+    private func errorBanner(_ message: String, offer: String? = nil) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 15))
+                .font(.body)
                 .foregroundStyle(HexTheme.danger)
             Text(message)
-                .font(.system(size: 13))
+                .font(.subheadline)
                 .foregroundStyle(HexTheme.textBase)
             Spacer(minLength: 0)
+            if let offer {
+                Button("Use \(SpeechModelUnavailable.interfaceName(offer))") {
+                    dictation.useOfferedLanguage()
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(HexTheme.textBase)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .frame(minHeight: 30)
+                .background(Color.white.opacity(0.09), in: Capsule())
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
         }
         .padding(14)
         .background(
@@ -878,42 +972,46 @@ struct ContentView: View {
         )
     }
 
-    private var primaryActionLabel: String {
-        switch dictation.phase {
-        case .modelRequired, .failed:
-            "Set up"
-        default:
-            "Dictate"
+    private func noticeBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "info.circle.fill")
+                .font(.body)
+                .foregroundStyle(HexTheme.textMuted)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(HexTheme.textBase)
+            Spacer(minLength: 0)
         }
+        .padding(14)
+        .background(
+            Color.white.opacity(0.055),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+    }
+
+    private var primaryActionLabel: String {
+        dictation.primaryActionPreparesModel ? String(localized: "Set up") : String(localized: "Dictate")
     }
 
     private var primaryActionIcon: String {
-        switch dictation.phase {
-        case .modelRequired, .failed:
-            "arrow.down"
-        default:
-            "mic.fill"
-        }
+        dictation.primaryActionPreparesModel ? "arrow.down" : "mic.fill"
     }
 
     private var handoffStatusLine: String? {
         if let notice = dictation.handoffNotice {
             return notice
         }
-        if case .attempting(let app) = dictation.autoReturnState {
-            return app.name
-        }
         switch dictation.phase {
         case .failed(let message):
             return message
         case .requestingPermission:
-            return "Allow microphone access"
+            return String(localized: "Allow microphone access")
         case .preparingModel:
-            return "Preparing model…"
+            return dictation.modelPreparation.detail
         case .transcribing:
-            return "Transcribing…"
+            return String(localized: "Transcribing…")
         case .ready where dictation.keyboardSessionEnabled:
-            return "Ready"
+            return String(localized: "Ready")
         default:
             return nil
         }

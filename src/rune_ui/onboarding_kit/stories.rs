@@ -1,25 +1,37 @@
-//! The onboarding options as playground stories (the `playground`
-//! experiment, ⇧⌘D, group Onboarding). Each plays itself on open and on R,
-//! and in a live desktop window pauses on `"Your turn"` with a focused
-//! [`rune::TextEdit`] so you can hold `⌥` and test real voice dictation live.
+//! Onboarding story state and progression used by the live first-run tour
+//! and its headless scenes/motion-gate tests.
+
+mod beat;
+#[cfg(test)]
+mod motion_gate;
+mod replay;
+
+pub(crate) use beat::{
+    Beat, DemoBeat, DemoPhase, PermissionKind, PracticeBeat, PracticePhase, TypingRun,
+};
+pub(super) use replay::strip;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rune::{Cx, El, Play, Playground, Story, TextEdit, TextStyle, Tx, col, el, row, text};
+#[cfg(test)]
+use rune::{Cx, El};
+use rune::{TextEdit, Tx};
 
+#[cfg(test)]
 use super::super::controls::Paint;
 use super::dictated::Dictated;
-use super::fixture::{
-    ANSWER_JAY, ANSWER_TRY, Download, EXAMPLE_REPLIES, Language, Speech, Take, downloaded,
-};
+use super::fixture::{ANSWER_TRY, Download, EXAMPLE_REPLIES, Language, Speech, Take, downloaded};
+#[cfg(test)]
+use super::flows;
+use super::hex_meter::BUILD_SECS;
 use super::hud_stage::{FlowHud, LiveHud};
 use super::live::Live;
+use super::scene_script::Script;
 use super::sfx::SfxTrack;
-use super::{flows, permissions, typing, versus};
+use super::{permissions, typing, versus};
 use crate::desktop::onboarding::Practice;
-use crate::feedback::KeySoundStyle;
 
 static LIVE_WINDOW: AtomicBool = AtomicBool::new(false);
 
@@ -33,10 +45,14 @@ pub(crate) fn is_live_window() -> bool {
 
 const DOWNLOAD_SECS: f64 = 9.0;
 const FIRST_RUN_SECS: f64 = 23.0;
-const SLOW_SECS: f64 = 31.0;
-const DOWNLOAD_HOLD: f64 = 2.8;
+/// Long enough that `"Almost ready"` waits and a sketch plays before the
+/// model lands, mid-sketch.
+#[cfg(test)]
+const SKETCH_DOWNLOAD_SECS: f64 = 59.2;
+/// How long the first run's `"Setting up Hex"` holds before its download
+/// flies up and `"Without Hex"` opens.
+const FIRST_RUN_HOLD: f64 = 1.6;
 const PERMISSIONS_WAIT: f64 = 0.6;
-const TYPING_LEAD: f64 = 1.15;
 const CLOSE_SECS: f64 = 0.65;
 const WORD_SECS: f64 = 0.22;
 const EXAMPLE_START: f64 = 0.6;
@@ -44,13 +60,16 @@ const EXAMPLE_GAP: f64 = 0.5;
 // Ask for the next display frame, including 120 Hz displays. Rune paces a
 // hidden or unpaced window itself rather than spinning on a zero deadline.
 pub(super) const FRAME: Duration = Duration::ZERO;
-const SIDE_W: f32 = 240.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flow {
+    #[cfg_attr(not(test), allow(dead_code))]
     Pill,
+    #[allow(dead_code)]
     Fill,
+    #[cfg_attr(not(test), allow(dead_code))]
     Shout,
+    #[cfg_attr(not(test), allow(dead_code))]
     Versus,
     FirstRun,
 }
@@ -64,11 +83,12 @@ pub(crate) enum Step {
     Hearing,
     Heard,
     Done,
-    Permissions,
+    Microphone,
     Waiting,
     Try,
     TryHearing,
     TryHeard,
+    Accessibility,
     Ready,
 }
 
@@ -96,23 +116,24 @@ pub(crate) struct Onboard {
     pub(crate) wants: Language,
     pub(crate) caps: Vec<String>,
     shortcut_index: usize,
-    pub(crate) step: Step,
+    /// The active beat and its per-beat clocks and flags.
+    pub(crate) beat: Beat,
     pub(crate) language: Option<Language>,
     pub(crate) now: f64,
     pub(crate) reduced: Cell<bool>,
     pub(crate) motion: super::landing::Motion,
     download_from: Option<f64>,
     pub(crate) download: Option<Download>,
-    pub(crate) parked_from: Option<f64>,
-    pub(crate) typing_from: Option<f64>,
-    pub(crate) voice_from: Option<f64>,
-    /// When the resting HUD plate first showed on `"With Hex"` or
-    /// `"Your turn"`: the HUD unfolds from here and keeps running through the
-    /// take, so pressing the shortcut never restarts it.
-    pub(crate) hud_from: Option<f64>,
-    pub(crate) take_from: Option<f64>,
-    /// How many `"Without Hex"` bubbles have flown out of the field so far.
-    sent_seen: usize,
+    /// Whether the download showed in the top bar at the last poll, when it
+    /// last flew there or back, and when that poll was
+    /// ([`super::pill::landed`]).
+    pub(crate) pill_up: bool,
+    pub(crate) pill_flew: f64,
+    polled: f64,
+    /// Every pause and the key pace of `"Without Hex"`, tunable live.
+    pub(crate) timing: typing::Timing,
+    /// `"Without Hex"` as [`Self::timing`] times it.
+    pub(crate) scene: typing::Scene,
     pub(crate) partial: &'static str,
     pub(crate) take: &'static Take,
     pub(crate) meter: (f32, f32),
@@ -121,33 +142,44 @@ pub(crate) struct Onboard {
     pub(crate) closed: f32,
     download_secs: f64,
     pub(crate) had_model: bool,
+    /// Both permissions are on.
     pub(crate) granted: bool,
+    /// The microphone is on.
+    pub(crate) mic_granted: bool,
+    /// The practice game has started this run.
+    played: bool,
     pub(crate) scripted_try: bool,
-    pub(crate) permissions_from: Option<f64>,
-    ready_from: Option<f64>,
     manual_override: bool,
     pub(crate) auto_due_at: Option<f64>,
     pub(crate) practice: TextEdit,
-    pub(crate) live_hold_from: Option<f64>,
     /// The `"Your turn"` plate, on the microphone's real level.
     pub(crate) hud: LiveHud,
     pub(crate) flow_hud: FlowHud,
-    /// A dictation's text landed since the plate last stepped.
-    pub(crate) hud_landed: bool,
     pub(crate) sfx: SfxTrack,
     /// Set when this is Hex's real first run (Labs):
     /// what the window's tour reports, in place of the fixtures.
     pub(crate) live: Option<Live>,
+    /// `"Hex is ready"`'s Launch at login ask.
+    pub(crate) login: super::login::LoginAsk,
     /// The dictated words flying into the practice field.
     pub(crate) dictated: Dictated,
     /// A story's stand-in for a real dictation on the interactive try.
     pub(crate) rehearsal: Option<Rehearsal>,
-    /// The interactive try as the practice game (`game`).
-    pub(crate) game: Option<super::game::Session>,
     /// The interactive try as the plain practice field, not the game.
     pub(crate) practice_field: bool,
+    /// Presses too short to dictate on the practice, for its coaching.
+    pub(crate) taps: u8,
+    /// The shortcut starts and stops dictation instead of being held.
+    pub(crate) toggle: bool,
+    /// A story that plays the whole first run by itself: it presses
+    /// the Launch Room's row, and its scripted player ends the game.
+    pub(crate) autoplay: bool,
+    /// The real download as the first run shows it.
+    pub(crate) replay: replay::Replay,
     /// Where Hex lives once onboarding closes, under `"Hex is ready"`.
     pub(crate) home: super::landing::Home,
+    /// `"Watch another one"` on `"Almost ready"`.
+    pub(crate) sketches: super::sketches::Sketches,
 }
 
 /// A story's dictation of [`ANSWER_TRY`] on the interactive `"Your turn"`,
@@ -207,6 +239,11 @@ const PRESET_SHORTCUTS: &[&[&str]] = &[&["⌥"], &["fn"], &["⌃", "Space"], &["
 
 impl Onboard {
     pub(super) fn new(flow: Flow) -> Self {
+        let timing = if flow == Flow::FirstRun {
+            typing::Timing::first_run()
+        } else {
+            typing::Timing::default()
+        };
         Self {
             flow,
             speech: Speech::Apple,
@@ -215,21 +252,20 @@ impl Onboard {
                 .dictation_hotkey
                 .keycaps(),
             shortcut_index: 0,
-            step: Step::Pick,
+            beat: Beat::Pick,
             language: None,
             now: 0.0,
             reduced: Cell::new(false),
             motion: super::landing::Motion::default(),
             download_from: None,
             download: None,
-            parked_from: None,
-            typing_from: None,
-            voice_from: None,
-            hud_from: None,
-            take_from: None,
-            sent_seen: 0,
+            pill_up: false,
+            pill_flew: f64::NEG_INFINITY,
+            polled: f64::NEG_INFINITY,
+            scene: typing::Scene::build(&timing),
+            timing,
             partial: "",
-            take: &ANSWER_JAY,
+            take: Script::chosen().take(),
             meter: (0.0, 0.0),
             examples_from: None,
             closed_from: None,
@@ -241,23 +277,26 @@ impl Onboard {
             },
             had_model: false,
             granted: false,
+            mic_granted: false,
+            played: false,
             scripted_try: false,
-            permissions_from: None,
-            ready_from: None,
             manual_override: false,
             auto_due_at: None,
             practice: TextEdit::default(),
-            live_hold_from: None,
             hud: LiveHud::default(),
             flow_hud: FlowHud::default(),
-            hud_landed: false,
             sfx: SfxTrack::default(),
             live: None,
+            login: super::login::LoginAsk::default(),
             dictated: Dictated::default(),
             rehearsal: None,
-            game: None,
             practice_field: false,
+            taps: 0,
+            toggle: false,
+            autoplay: false,
+            replay: replay::Replay::default(),
             home: super::landing::Home::MenuBar,
+            sketches: super::sketches::Sketches::default(),
         }
     }
 
@@ -270,11 +309,11 @@ impl Onboard {
     }
 
     pub(crate) fn pick(&mut self, language: Language) {
-        if self.step != Step::Pick {
+        if self.step() != Step::Pick {
             return;
         }
         self.language = Some(language);
-        self.step = Step::Started;
+        self.beat = Beat::Started;
         self.download_from = Some(self.now);
         self.download = Some(Download {
             language,
@@ -330,10 +369,6 @@ impl Onboard {
         self.sfx.on_capsule_tap();
     }
 
-    pub(crate) fn choose_key_sound(&mut self, style: KeySoundStyle) {
-        self.sfx.set_style_and_preview(style, self.now);
-    }
-
     /// Called when the interactive `"Your turn"` [`TextArea`] changes (e.g. a
     /// real dictation paste from Hex lands or the user types).
     pub(crate) fn on_practice_change(&mut self, _: &mut Tx) {
@@ -342,12 +377,18 @@ impl Onboard {
         }
         self.dictated.changed(&self.practice.text, self.now);
         let has_words = !self.practice.text.trim().is_empty();
-        self.hud_landed |= has_words;
-        if has_words && self.step == Step::Try {
-            self.step = Step::TryHeard;
+        let mut landed = false;
+        if let Some(practice) = self.beat.practice_mut() {
+            practice.hud_landed |= has_words;
+            if has_words && matches!(practice.phase, PracticePhase::Try) {
+                practice.phase = PracticePhase::Heard { take_from: None };
+                landed = true;
+            } else if !has_words && matches!(practice.phase, PracticePhase::Heard { .. }) {
+                practice.phase = PracticePhase::Try;
+            }
+        }
+        if landed {
             self.sfx.on_live_dictation_landed(self.now);
-        } else if !has_words && self.step == Step::TryHeard {
-            self.step = Step::Try;
         }
     }
 
@@ -356,28 +397,14 @@ impl Onboard {
         self.manual_override = true;
         self.auto_due_at = None;
         self.sfx.on_capsule_tap();
-        match self.step {
-            // The real first run moves on as the story does, so the model
-            // and permissions it still waits for decide the next page.
-            Step::Done | Step::Permissions if self.live.is_some() => {
+        match self.step() {
+            // The permission steps move on as the story does, so the model
+            // and the permissions still to come decide the next page.
+            Step::Microphone | Step::Accessibility => {
                 self.auto_due_at = Some(self.now);
             }
-            Step::Done if self.flow == Flow::FirstRun => {
-                if !self.granted {
-                    self.jump_to_permissions();
-                } else {
-                    self.jump_to_try();
-                }
-            }
-            Step::Done => {
-                self.jump_to_ready();
-            }
-            Step::Permissions => {
-                self.jump_to_try();
-            }
-            Step::TryHeard => {
-                self.jump_to_ready();
-            }
+            Step::Done => self.jump_to_ready(),
+            Step::TryHeard => self.after_game(),
             _ => {}
         }
     }
@@ -385,16 +412,38 @@ impl Onboard {
     /// Skip on the demo or the practice: on to the next step setup still
     /// needs (the permissions, then the model), else Hex is ready.
     pub(crate) fn skip_optional(&mut self) {
-        if !self.step.optional() {
+        if !self.step().optional() {
             return;
         }
         if !self.granted {
-            self.jump_to_permissions();
+            self.resume_setup();
         } else if !self.can_hear() {
             self.jump_to_waiting();
         } else {
             self.jump_to_ready();
         }
+    }
+
+    /// Leaving the practice: Accessibility, if it's still to ask for, then
+    /// `"Hex is ready"`.
+    pub(crate) fn after_game(&mut self) {
+        if self.granted {
+            self.jump_to_ready();
+        } else {
+            self.jump_to_accessibility();
+        }
+    }
+
+    /// Leaves the practice as Continue would, but keeps the soundtrack so
+    /// far, for a story that plays itself.
+    pub(super) fn leave_game_keeping_sound(&mut self, now: f64) {
+        self.manual_override = true;
+        self.auto_due_at = if self.granted {
+            self.jump_to_ready();
+            None
+        } else {
+            to_accessibility(self, now).map(|secs| now + secs)
+        };
     }
 
     /// The real first run's next beat is due now.
@@ -409,63 +458,128 @@ impl Onboard {
         self.manual_override = true;
         self.sfx.clear();
         self.practice.focused = false;
-        self.live_hold_from = None;
-        self.game = None;
-        self.step = Step::Started;
+        self.beat = Beat::Started;
         self.auto_due_at = Some(self.now);
-    }
-
-    pub(crate) fn jump_to_download(&mut self) {
-        self.manual_override = true;
-        self.sfx.clear();
-        self.practice.focused = false;
-        self.live_hold_from = None;
-        self.step = Step::Started;
-        let lang = self.wants;
-        self.language = Some(lang);
-        self.download_from = Some(self.now);
-        self.closed_from = None;
-        self.closed = 0.0;
-        self.download = Some(Download {
-            language: lang,
-            downloaded: 0,
-            total: lang.bytes(),
-        });
-        self.sfx.on_download_start(self.now);
-        self.auto_due_at = Some(self.now + DOWNLOAD_HOLD);
     }
 
     pub(crate) fn jump_to_demo(&mut self) {
         self.manual_override = true;
         self.sfx.clear();
         self.practice.focused = false;
-        self.live_hold_from = None;
         self.ensure_download(false);
-        self.step = Step::Parked;
-        self.parked_from = Some(self.now);
-        let tf = self.now + TYPING_LEAD;
-        self.typing_from = Some(tf);
-        self.voice_from = None;
-        self.hud_from = None;
-        self.take_from = None;
         self.partial = "";
-        self.sfx.on_without_hex(self.now, tf, self.had_model);
-        self.auto_due_at = Some(tf + typing::duration() + 1.15);
+        self.auto_due_at = None;
+        park(self, self.now);
     }
 
-    pub(crate) fn jump_to_permissions(&mut self) {
+    /// `Skip →` or Escape: leaves the comedy for whatever follows it. True
+    /// when there was one to skip.
+    pub(crate) fn skip_scene(&mut self) -> bool {
+        if !versus::skippable(self) {
+            return false;
+        }
+        self.manual_override = true;
+        self.sfx.clear();
+        self.sfx.on_capsule_tap();
+        let now = self.now;
+        self.auto_due_at = if self.flow == Flow::FirstRun {
+            leave_comedy(self, now)
+        } else {
+            if let Some(demo) = self.beat.demo_mut() {
+                demo.enter_done();
+            }
+            next_beat(self, now)
+        }
+        .map(|secs| now + secs);
+        true
+    }
+
+    pub(crate) fn start_scene(&mut self) {
+        let Some(demo) = self.beat.demo_mut() else {
+            return;
+        };
+        if !matches!(demo.phase, DemoPhase::Parked) || demo.typing.is_some() {
+            return;
+        }
+        // The conversation opens on Jay finishing his question; the scene's
+        // clock starts once it lands.
+        let from = self.now + self.timing.opening;
+        demo.typing = Some(TypingRun {
+            from,
+            in_place: false,
+        });
+        self.manual_override = true;
+        self.sfx.on_opened(self.now);
+        self.sfx.on_without_hex(from, &self.scene);
+        self.auto_due_at = Some(from + self.scene.duration());
+    }
+
+    /// `"Without Hex"` with the conversation already open: Jay's messages
+    /// land in it one by one, each with its sound, and the scene's clock
+    /// starts after them. The first run opens this way.
+    pub(crate) fn open_scene(&mut self) {
+        let from = self.now + self.scene.lead_in();
+        let Some(demo) = self.beat.demo_mut() else {
+            return;
+        };
+        if !matches!(demo.phase, DemoPhase::Parked) || demo.typing.is_some() {
+            return;
+        }
+        demo.typing = Some(TypingRun {
+            from,
+            in_place: true,
+        });
+        self.sfx.on_arrivals(from, &self.scene);
+        self.sfx.on_without_hex(from, &self.scene);
+        self.auto_due_at = Some(from + self.scene.duration());
+    }
+
+    /// Rebuilds [`Self::scene`] after a change to [`Self::timing`].
+    #[cfg(test)]
+    fn retime(&mut self) {
+        self.scene = typing::Scene::build(&self.timing);
+        if let Some(demo) = self.beat.demo_mut()
+            && matches!(demo.phase, DemoPhase::Parked)
+            && demo.typing.is_some()
+        {
+            // A scene already playing starts over, waiting for the button.
+            demo.typing = None;
+            demo.sent_seen = 0;
+            self.auto_due_at = None;
+            self.sfx.clear();
+        }
+    }
+
+    pub(crate) fn jump_to_microphone(&mut self) {
+        self.leave_for_permission();
+        let now = self.now;
+        self.auto_due_at = to_microphone(self, now).map(|secs| now + secs);
+    }
+
+    pub(crate) fn jump_to_accessibility(&mut self) {
+        self.leave_for_permission();
+        let now = self.now;
+        self.auto_due_at = to_accessibility(self, now).map(|secs| now + secs);
+    }
+
+    fn leave_for_permission(&mut self) {
         self.manual_override = true;
         self.sfx.clear();
         self.practice.focused = false;
-        self.live_hold_from = None;
         self.ensure_download(false);
-        self.step = Step::Permissions;
-        self.permissions_from = Some(self.now);
-        if self.live.is_some() {
-            self.auto_due_at = Some(self.now + PERMISSIONS_WAIT);
+    }
+
+    /// A real first run resumed at setup: the first permission it still
+    /// asks for, else (Linux and Windows ask for none) on to the practice.
+    pub(super) fn resume_setup(&mut self) {
+        if !self.mic_granted {
+            self.jump_to_microphone();
+        } else if !self.granted {
+            self.jump_to_accessibility();
         } else {
-            self.sfx.on_permissions(self.now);
-            self.auto_due_at = Some(self.now + permissions::PERMISSIONS_SECS);
+            self.leave_for_permission();
+            let now = self.now;
+            self.auto_due_at = to_practice(self, now).map(|secs| now + secs);
         }
     }
 
@@ -474,19 +588,16 @@ impl Onboard {
         self.auto_due_at = None;
         self.sfx.clear();
         self.ensure_download(true);
-        self.take_from = None;
-        self.hud_from = Some(self.now);
         self.partial = "";
-        self.live_hold_from = None;
         self.practice = TextEdit::default();
         self.practice.focused = self.interactive_try();
         self.dictated.reset();
-        self.game = None;
+        self.played = true;
         if let Some(rehearsal) = self.rehearsal.as_mut() {
             *rehearsal = Rehearsal::new(rehearsal.streams);
             rehearsal.from = self.now;
         }
-        self.step = Step::Try;
+        self.beat = Beat::Practice(Box::new(PracticeBeat::new(self.now)));
         if !self.interactive_try() {
             self.auto_due_at = Some(self.now + 1.2);
         }
@@ -495,7 +606,7 @@ impl Onboard {
     /// The real first run sets these as the story would at its start.
     pub(super) fn begin_live(&mut self, now: f64) {
         self.manual_override = true;
-        self.auto_due_at = Some(now + begin_first_run(self, now));
+        self.auto_due_at = begin_first_run(self, now).map(|secs| now + secs);
     }
 
     /// The real first run's `"Almost ready"`, for a run resumed past the
@@ -503,8 +614,9 @@ impl Onboard {
     pub(super) fn jump_to_waiting(&mut self) {
         self.manual_override = true;
         self.sfx.clear();
+        self.practice.focused = false;
         self.ensure_download(false);
-        self.step = Step::Waiting;
+        self.beat = Beat::Waiting;
         self.auto_due_at = Some(self.now);
     }
 
@@ -512,11 +624,17 @@ impl Onboard {
         self.manual_override = true;
         self.auto_due_at = None;
         self.practice.focused = false;
-        self.live_hold_from = None;
         self.ensure_download(true);
-        self.step = Step::Ready;
-        self.ready_from = Some(self.now);
-        self.sfx.on_ready(self.now);
+        self.beat = Beat::Ready { from: self.now };
+        self.sfx.on_ready(self.now, self.reduced.get());
+    }
+
+    /// Seconds since `"Hex is ready"` appeared; a scene opened on it shows
+    /// it settled.
+    pub(crate) fn ready_age(&self) -> f64 {
+        self.beat
+            .ready_from()
+            .map_or(f64::INFINITY, |from| self.now - from)
     }
 
     pub(crate) fn downloaded(&self) -> bool {
@@ -524,10 +642,10 @@ impl Onboard {
     }
 
     pub(crate) fn listening_peak(&self) -> Option<f32> {
-        if self.live_hold_from.is_some() {
+        if self.live_hold_from().is_some() {
             return Some(crate::audio::input_level::recent().unwrap_or(0.0));
         }
-        matches!(self.step, Step::Hearing | Step::TryHearing).then_some(self.meter.1)
+        matches!(self.step(), Step::Hearing | Step::TryHearing).then_some(self.meter.1)
     }
 
     pub(crate) fn demo_hears(&self) -> bool {
@@ -566,132 +684,22 @@ impl Onboard {
     }
 }
 
-pub(crate) fn add<S: 'static>(playground: Playground<S>) -> Playground<S> {
-    playground
-        .story(story("Prototypes/Onboarding/Option · Pill", || {
-            Onboard::new(Flow::Pill)
-        }))
-        .story(story("Prototypes/Onboarding/Option · Fill", || {
-            Onboard::new(Flow::Fill)
-        }))
-        .story(story("Prototypes/Onboarding/Option · Shout", || {
-            Onboard::new(Flow::Shout)
-        }))
-        .story(story(
-            "Prototypes/Onboarding/Without Hex · With Hex",
-            || Onboard::new(Flow::Versus),
-        ))
-        .story(first_run())
-}
-
-fn first_run() -> Story<Onboard> {
-    Story::new(
-        "Prototypes/Onboarding/First run",
-        || {
-            let mut s = Onboard::new(Flow::FirstRun);
-            s.speech = Speech::AfterDownload;
-            s
-        },
-        view,
-    )
-    .poll(poll)
-    .trigger('r', "Play", play)
-    .trigger('t', "Jump to Your turn", |s, _| s.jump_to_try())
-    .trigger('s', "Next typing sound", |s, _| {
-        let next = s.sfx.style.next();
-        s.choose_key_sound(next);
-    })
-    .trigger('d', "Finish the download", finish_download)
-    .variant("Download done by the try", |_| {})
-    .variant("Slow download", |s| s.download_secs = SLOW_SECS)
-    .variant("Mac in French", |s| s.wants = Language::Other)
-    .variant("Model already downloaded", |s| s.had_model = true)
-    .variant("Permissions already granted", |s| s.granted = true)
-    .variant("Auto-play video", |s| s.scripted_try = true)
-    .variant("Your turn, model streams", |s| {
-        s.rehearsal = Some(Rehearsal::new(true));
-    })
-    .variant("Your turn, model doesn't stream", |s| {
-        s.rehearsal = Some(Rehearsal::new(false));
-    })
-    .variant("Your turn, practice field", |s| {
-        s.rehearsal = Some(Rehearsal::new(true));
-        s.practice_field = true;
-    })
-    .variant("Quick motion", |s| {
-        s.motion.enter = 0.28;
-        s.motion.exit = 0.20;
-        s.motion.keyboard = 0.5;
-    })
-    .variant("Gentle motion", |s| {
-        s.motion.enter = 0.4;
-        s.motion.exit = 0.3;
-        s.motion.keyboard = 0.8;
-    })
-    .side(side)
-}
-
-fn finish_download(s: &mut Onboard, _: &mut Play<'_, Onboard>) {
-    if let Some(from) = s.download_from.as_mut() {
-        *from -= s.download_secs;
-    }
-}
-
-fn story(name: &'static str, init: fn() -> Onboard) -> Story<Onboard> {
-    Story::new(name, init, view)
-        .poll(poll)
-        .trigger('r', "Play", play)
-        .trigger('d', "Finish the download", finish_download)
-        .variant("macOS 26 and later", |s| s.speech = Speech::Apple)
-        .variant("Windows, Linux, older macOS", |s| {
-            s.speech = Speech::AfterDownload;
-        })
-        .variant("Other language, no Apple Speech", |s| {
-            s.speech = Speech::AfterDownload;
-            s.wants = Language::Other;
-        })
-        .side(side)
-}
-
+#[cfg(test)]
 fn view(s: &Onboard, cx: &mut Cx<Onboard>) -> El {
     let p = Paint::new(cx.system_dark(), cx.env().scale);
     s.reduced.set(cx.is_reduced_motion());
     flows::view(p, s)
 }
 
-fn play(s: &mut Onboard, play: &mut Play<'_, Onboard>) {
-    s.now = play.now();
-    s.ready_from = None;
-    s.manual_override = false;
-    s.auto_due_at = None;
-    s.practice.focused = false;
-    s.live_hold_from = None;
-    s.sfx.clear();
-    s.examples_from = Some(play.now());
-    if s.rehearsal.is_some() {
-        s.had_model = true;
-        s.granted = true;
-        s.jump_to_try();
-        play.wake_after(Duration::ZERO);
-        return;
-    }
-    if s.flow == Flow::FirstRun {
-        start_first_run(s, play);
-        return;
-    }
-    play.after(if s.flow == Flow::Versus { 1.4 } else { 2.6 }, advance);
-    play.wake_after(Duration::ZERO);
-}
-
-fn start_first_run(s: &mut Onboard, play: &mut Play<'_, Onboard>) {
-    let delay = begin_first_run(s, play.now());
-    play.after(delay, advance);
-    play.wake_after(Duration::ZERO);
+/// `"Without Hex"`, waiting for the Launch Room's row.
+fn park(s: &mut Onboard, now: f64) {
+    s.beat = Beat::Demo(DemoBeat::parked(now));
+    s.sfx.on_parked(now, s.had_model);
 }
 
 /// Starts the first run at `now`; the story's next beat is due after the
 /// returned seconds.
-pub(super) fn begin_first_run(s: &mut Onboard, now: f64) -> f64 {
+pub(super) fn begin_first_run(s: &mut Onboard, now: f64) -> Option<f64> {
     s.now = now;
     s.flow_hud = FlowHud::default();
     s.examples_from = Some(now);
@@ -703,90 +711,112 @@ pub(super) fn begin_first_run(s: &mut Onboard, now: f64) -> f64 {
         s.download_from = None;
         s.closed = 1.0;
         s.closed_from = None;
-        s.step = Step::Parked;
-        s.parked_from = Some(now);
-        let tf = now + TYPING_LEAD;
-        s.typing_from = Some(tf);
-        s.sfx.on_without_hex(now, tf, true);
-        TYPING_LEAD + typing::duration() + 1.15
+        park(s, now);
+        Some(0.0)
     } else {
         s.sfx.on_download_start(now);
-        DOWNLOAD_HOLD
+        Some(FIRST_RUN_HOLD)
     }
 }
 
-fn advance(s: &mut Onboard, play: &mut Play<'_, Onboard>) {
+/// Moves the story one beat on at `now`; the next is due after the returned
+/// seconds, or waits for the user.
+fn next_beat(s: &mut Onboard, now: f64) -> Option<f64> {
     const WAIT: f64 = 0.25;
-    if s.manual_override {
-        return;
-    }
-    s.now = play.now();
     if s.flow == Flow::FirstRun {
-        if let Some(secs) = first_run_next(s, play.now()) {
-            play.after(secs, advance);
-        }
-        play.wake_after(Duration::ZERO);
-        return;
+        return first_run_next(s, now);
     }
-    let next = match s.step {
+    match s.step() {
         Step::Pick => {
             s.pick(s.wants);
-            s.sfx.on_download_start(play.now());
+            s.sfx.on_download_start(now);
             Some(if s.flow == Flow::Shout { 0.6 } else { 0.9 })
         }
-        Step::Started => {
-            s.step = Step::Parked;
-            s.parked_from = Some(play.now());
-            if s.flow == Flow::Versus {
-                let tf = play.now() + TYPING_LEAD;
-                s.typing_from = Some(tf);
-                s.sfx.on_without_hex(play.now(), tf, false);
-                Some(TYPING_LEAD + typing::duration() + 1.0)
-            } else {
-                Some(0.5)
-            }
+        Step::Started if s.flow == Flow::Versus => {
+            park(s, now);
+            None
         }
+        Step::Started => {
+            s.beat = Beat::Demo(DemoBeat::parked(now));
+            Some(0.5)
+        }
+        Step::Parked if s.beat.demo().is_none_or(|d| d.typing.is_none()) => None,
         Step::Parked if s.can_hear() => {
-            s.step = Step::YourTurn;
-            s.voice_from = Some(play.now());
-            s.hud_from = Some(play.now());
-            Some(1.1)
+            if let Some(demo) = s.beat.demo_mut() {
+                demo.enter_your_turn(now);
+            }
+            s.sfx.on_rewind(now);
+            Some(versus::BEFORE_KEY)
         }
         Step::Parked => Some(WAIT),
         Step::YourTurn => {
-            s.step = Step::Hearing;
-            s.take_from = Some(play.now());
-            s.sfx.on_voice_take(play.now(), &ANSWER_JAY);
-            Some(ANSWER_JAY.release + 0.1)
+            hear(s, now);
+            Some(Script::chosen().take().release + 0.1)
+        }
+        Step::Hearing if s.flow == Flow::Versus => {
+            if let Some(demo) = s.beat.demo_mut() {
+                demo.enter_heard();
+            }
+            Some(versus::reply_secs(s))
         }
         Step::Hearing => {
-            s.step = Step::Heard;
-            Some(if s.flow == Flow::Versus { 1.6 } else { 1.2 })
+            if let Some(demo) = s.beat.demo_mut() {
+                demo.enter_heard();
+            }
+            Some(1.2)
         }
         Step::Heard if s.downloaded() => {
-            s.step = Step::Done;
-            Some(1.2)
+            if let Some(demo) = s.beat.demo_mut() {
+                demo.enter_done();
+            }
+            s.sfx.on_score(now);
+            Some(SCORE_HOLD)
         }
         Step::Heard => Some(WAIT),
         Step::Done => {
-            s.step = Step::Ready;
-            s.ready_from = Some(play.now());
-            s.sfx.on_ready(play.now());
+            s.beat = Beat::Ready { from: now };
+            s.sfx.on_ready(now, s.reduced.get());
             None
         }
         _ => None,
-    };
-    if let Some(secs) = next {
-        play.after(secs, advance);
     }
-    play.wake_after(Duration::ZERO);
 }
 
+/// How long the score holds before the story moves on, when nobody is
+/// there to press `Continue →`.
+const SCORE_HOLD: f64 = 4.5;
+
+/// `"With Hex"`: the shortcut goes down and Jay's answer is spoken.
+fn hear(s: &mut Onboard, now: f64) {
+    s.take = Script::chosen().take();
+    if let Some(demo) = s.beat.demo_mut() {
+        demo.enter_hearing(now);
+    }
+    s.sfx.on_voice_take(now, s.take);
+    s.sfx.on_words(
+        versus::launches(s.streams()).into_iter().map(|at| now + at),
+        &mut super::sfx::WordHits::default(),
+    );
+    let beats = versus::hex_beats(s.streams(), &s.timing);
+    s.sfx.on_hex_reply(now, &beats);
+}
+
+/// The first run: `"Without Hex"` and a scripted `"With Hex"` play while
+/// the model downloads, then the microphone, the practice game as the
+/// user's own `"With Hex"` once the model is in, Accessibility, and
+/// `"Hex is ready"`.
 pub(super) fn first_run_next(s: &mut Onboard, now: f64) -> Option<f64> {
     const WAIT: f64 = 0.25;
-    match s.step {
+    match s.step() {
         // The real permissions wait for macOS, then hold their checks a beat.
-        Step::Permissions if s.live.as_ref().is_some_and(|live| !live.granted_for(now)) => {
+        Step::Microphone
+            if s.live
+                .as_ref()
+                .is_some_and(|live| !live.mic_granted_for(now)) =>
+        {
+            Some(WAIT)
+        }
+        Step::Accessibility if s.live.as_ref().is_some_and(|live| !live.granted_for(now)) => {
             Some(WAIT)
         }
         // The real first run's model step holds the download page.
@@ -794,85 +824,181 @@ pub(super) fn first_run_next(s: &mut Onboard, now: f64) -> Option<f64> {
             Some(WAIT)
         }
         Step::Pick | Step::Started => {
-            s.step = Step::Parked;
-            s.parked_from = Some(now);
-            let tf = now + TYPING_LEAD;
-            s.typing_from = Some(tf);
-            s.sfx.on_without_hex(now, tf, s.had_model);
-            Some(TYPING_LEAD + typing::duration() + 1.15)
+            park(s, now);
+            first_run_next(s, now)
         }
+        // The conversation is there as the download flies up.
+        Step::Parked if s.beat.demo().is_none_or(|d| d.typing.is_none()) => {
+            s.open_scene();
+            Some(s.scene.lead_in() + s.scene.duration() + COMEDY_HOLD)
+        }
+        // `"Without Hex"` plays out and its last line holds a beat; then
+        // `"With Hex"` shows how it goes, with nothing asked of the user
+        // yet.
         Step::Parked => {
-            s.step = Step::YourTurn;
-            s.voice_from = Some(now);
-            s.hud_from = Some(now);
-            Some(1.15)
+            let from = s.beat.demo()?.typing_from()?;
+            let left = from + s.scene.duration() + COMEDY_HOLD - now;
+            if left > 1e-3 {
+                return Some(left);
+            }
+            if let Some(demo) = s.beat.demo_mut() {
+                demo.enter_your_turn(now);
+            }
+            s.sfx.on_rewind(now);
+            Some(versus::BEFORE_KEY)
         }
         Step::YourTurn => {
-            s.step = Step::Hearing;
-            s.take = &ANSWER_JAY;
-            s.take_from = Some(now);
-            s.sfx.on_voice_take(now, &ANSWER_JAY);
-            Some(ANSWER_JAY.release + 0.1)
+            hear(s, now);
+            Some(Script::chosen().take().release + 0.1)
         }
         Step::Hearing => {
-            s.step = Step::Heard;
-            Some(1.5)
-        }
-        Step::Heard => {
-            s.step = Step::Done;
-            Some(1.3)
-        }
-        Step::Done if !s.granted => {
-            s.step = Step::Permissions;
-            s.permissions_from = Some(now);
-            s.sfx.on_permissions(now);
-            Some(permissions::PERMISSIONS_SECS)
-        }
-        Step::Done | Step::Permissions if !s.can_hear() => {
-            s.step = Step::Waiting;
-            s.sfx.on_almost_ready(now);
-            Some(WAIT)
-        }
-        Step::Waiting if !s.can_hear() => Some(WAIT),
-        Step::Waiting if s.closed < 1.0 => Some(0.9),
-        Step::Done | Step::Permissions | Step::Waiting => {
-            s.step = Step::Try;
-            s.take_from = None;
-            s.hud_from = Some(now);
-            s.partial = "";
-            s.practice = TextEdit::default();
-            s.dictated.reset();
-            if s.interactive_try() {
-                s.practice.focused = true;
-                None
-            } else {
-                Some(1.2)
+            if let Some(demo) = s.beat.demo_mut() {
+                demo.enter_heard();
             }
+            Some(versus::reply_secs(s))
         }
+        // The happy ending holds a beat before the permissions come in.
+        Step::Heard => {
+            let done = s
+                .beat
+                .demo()
+                .and_then(DemoBeat::take_from)
+                .map_or(now, |from| from + versus::hex_done_secs(s));
+            let left = done + ENDING_HOLD - now;
+            if left > 1e-3 {
+                return Some(left);
+            }
+            leave_comedy(s, now)
+        }
+        Step::Microphone | Step::Waiting => to_practice(s, now),
         Step::Try => {
             if s.interactive_try() {
                 return None;
             }
-            s.step = Step::TryHearing;
+            if let Some(practice) = s.beat.practice_mut() {
+                practice.phase = PracticePhase::Hearing { take_from: now };
+            }
             s.take = &ANSWER_TRY;
-            s.take_from = Some(now);
             s.sfx.on_voice_take(now, &ANSWER_TRY);
             Some(ANSWER_TRY.release + 0.1)
         }
         Step::TryHearing => {
-            s.step = Step::TryHeard;
+            if let Some(practice) = s.beat.practice_mut()
+                && let PracticePhase::Hearing { take_from } = practice.phase
+            {
+                practice.phase = PracticePhase::Heard {
+                    take_from: Some(take_from),
+                };
+            }
             Some(2.2)
         }
         Step::TryHeard => {
             if s.interactive_try() {
                 return None;
             }
-            s.step = Step::Ready;
-            s.ready_from = Some(now);
-            s.sfx.on_ready(now);
+            if s.granted {
+                s.jump_to_ready();
+                None
+            } else {
+                to_accessibility(s, now)
+            }
+        }
+        // A real first run that had to ask before the practice plays it now.
+        Step::Accessibility if !s.played => to_practice(s, now),
+        Step::Accessibility => {
+            s.jump_to_ready();
             None
         }
-        Step::Ready => None,
+        // The first run has no score: `"With Hex"` goes on to the microphone.
+        Step::Done | Step::Ready => None,
+    }
+}
+
+/// Short presses on the practice before it offers tap to start instead.
+pub(crate) const TAPS_BEFORE_TOGGLE: u8 = 2;
+
+/// The longest gap between polls that still plays a flight.
+const FLIGHT_SEEN: f64 = 0.25;
+
+/// How long `"Without Hex"`'s last line holds before the first run moves on,
+/// after the scene's own hold on the removal ([`typing::Timing::fired`]).
+const COMEDY_HOLD: f64 = 0.8;
+/// How long `"With Hex"`'s happy ending stays before the first run moves on.
+const ENDING_HOLD: f64 = 1.5;
+
+/// Out of the comedy, by `"With Hex"`'s end or `Skip →`.
+fn leave_comedy(s: &mut Onboard, now: f64) -> Option<f64> {
+    if s.mic_granted || s.granted {
+        to_practice(s, now)
+    } else {
+        to_microphone(s, now)
+    }
+}
+
+fn to_microphone(s: &mut Onboard, now: f64) -> Option<f64> {
+    s.practice.focused = false;
+    s.beat = Beat::Permission {
+        kind: PermissionKind::Microphone,
+        from: now,
+    };
+    if s.live.is_some() {
+        return Some(PERMISSIONS_WAIT);
+    }
+    s.sfx.on_microphone(now);
+    Some(permissions::MIC_SECS)
+}
+
+fn to_accessibility(s: &mut Onboard, now: f64) -> Option<f64> {
+    s.practice.focused = false;
+    s.beat = Beat::Permission {
+        kind: PermissionKind::Accessibility,
+        from: now,
+    };
+    if s.live.is_some() {
+        return Some(PERMISSIONS_WAIT);
+    }
+    s.sfx.on_accessibility(now);
+    Some(permissions::AX_SECS)
+}
+
+/// On to the practice game as `"With Hex"`, once Hex can hear: until the
+/// model is in, a calm `"Almost ready"`. Hex's shortcut works only with
+/// Accessibility, so a real first run without it asks for it first.
+fn to_practice(s: &mut Onboard, now: f64) -> Option<f64> {
+    const WAIT: f64 = 0.25;
+    if s.live.is_some() && !s.granted {
+        return to_accessibility(s, now);
+    }
+    if !s.can_hear() {
+        if s.step() != Step::Waiting {
+            s.beat = Beat::Waiting;
+            s.sfx.on_almost_ready(now);
+        }
+        return Some(WAIT);
+    }
+    // A sketch playing goes on to its next stop first.
+    if s.step() == Step::Waiting
+        && let Some(left) = super::sketches::hold(s, now)
+    {
+        return Some(left);
+    }
+    if s.step() == Step::Waiting && s.closed < 1.0 {
+        return Some(0.9);
+    }
+    s.beat = Beat::Practice(Box::new(PracticeBeat::new(now)));
+    s.played = true;
+    s.partial = "";
+    s.practice = TextEdit::default();
+    s.dictated.reset();
+    if let Some(rehearsal) = s.rehearsal.as_mut() {
+        *rehearsal = Rehearsal::new(rehearsal.streams);
+        rehearsal.from = now;
+    }
+    if s.interactive_try() {
+        s.practice.focused = true;
+        None
+    } else {
+        Some(1.2)
     }
 }
 
@@ -909,6 +1035,7 @@ pub(super) fn physical_shortcut_held(_: &[String]) -> bool {
     false
 }
 
+#[cfg(test)]
 fn poll(s: &mut Onboard, now: f64, tx: &mut Tx) -> bool {
     if advance_to(s, now, tx) {
         tx.wake_after(FRAME);
@@ -919,22 +1046,35 @@ fn poll(s: &mut Onboard, now: f64, tx: &mut Tx) -> bool {
 /// Moves the story to `now`; true while anything on it still moves.
 pub(super) fn advance_to(s: &mut Onboard, now: f64, tx: &mut Tx) -> bool {
     s.now = now;
-    tx.trace_channel("onboarding.step", "phase", s.step as u32 as f32);
+    tx.trace_channel("onboarding.step", "phase", s.step() as u32 as f32);
     tx.trace_channel("onboarding.mic", "level", s.listening_peak().unwrap_or(0.0));
-    // A sent `"Without Hex"` reply lifts out of the field into its bubble.
-    let sent = versus::sent_count(s);
-    for i in s.sent_seen..sent {
-        tx.launch("typed/line0", format!("sent-bubble-{i}"));
+    if let Some(demo) = s.beat.demo() {
+        let sent_seen = demo.sent_seen;
+        let hex_seen = demo.hex_seen;
+        // A sent `"Without Hex"` reply lifts out of the field into its bubble.
+        let sent = versus::sent_count(s);
+        for i in sent_seen..sent {
+            tx.launch("typed/line0", format!("sent-bubble-{i}"));
+        }
+        // `"With Hex"`'s answer lifts out of the field from its first word.
+        let hex_sent = versus::hex_sent(s);
+        if hex_sent && !hex_seen {
+            tx.launch("w0", "hex-bubble");
+        }
+        if let Some(demo) = s.beat.demo_mut() {
+            demo.sent_seen = sent;
+            demo.hex_seen = hex_sent;
+        }
     }
-    s.sent_seen = sent;
+    super::sketches::advance(s, now, tx);
     if s.manual_override
         && let Some(due) = s.auto_due_at
         && now >= due
     {
-        s.auto_due_at = first_run_next(s, now).map(|secs| now + secs);
+        s.auto_due_at = next_beat(s, now).map(|secs| now + secs);
     }
 
-    let trying = s.interactive_try() && matches!(s.step, Step::Try | Step::TryHeard);
+    let trying = s.interactive_try() && matches!(s.step(), Step::Try | Step::TryHeard);
     if trying && super::game::step(s, now) {
         s.hud.clear();
     } else if trying {
@@ -945,15 +1085,15 @@ pub(super) fn advance_to(s: &mut Onboard, now: f64, tx: &mut Tx) -> bool {
             None => s.live.as_ref().map(|live| live.listening),
         };
         let held = real.unwrap_or_else(|| physical_shortcut_held(&s.caps));
-        match (s.live_hold_from, held) {
+        match (s.live_hold_from(), held) {
             (None, true) => {
-                s.live_hold_from = Some(now);
+                s.set_live_hold_from(Some(now));
                 if real.is_none() {
                     s.sfx.on_live_shortcut_down(now);
                 }
             }
             (Some(_), false) => {
-                s.live_hold_from = None;
+                s.set_live_hold_from(None);
                 if real.is_none() {
                     s.sfx.on_live_shortcut_up(now);
                 }
@@ -978,29 +1118,57 @@ pub(super) fn advance_to(s: &mut Onboard, now: f64, tx: &mut Tx) -> bool {
             s.on_practice_change(tx);
         }
         s.dictated.settle(now);
-        let landed = std::mem::take(&mut s.hud_landed);
+        let landed = s
+            .beat
+            .practice_mut()
+            .is_some_and(|p| std::mem::take(&mut p.hud_landed));
+        let holding = s.live_hold_from().is_some();
         s.hud.step(
             now,
-            s.live_hold_from.is_some(),
+            holding,
             crate::audio::input_level::recent(),
             landed,
             s.reduced.get(),
         );
     } else {
-        s.game = None;
-        s.live_hold_from = None;
+        if let Some(practice) = s.beat.practice_mut() {
+            practice.game = None;
+            practice.live_hold_from = None;
+        }
         s.hud.clear();
     }
 
+    // The download flies when its place changes. A jump in the story's
+    // clock (a fixture, a seek) lands it at once.
+    let up = super::pill::up(s);
+    if up != s.pill_up {
+        s.pill_up = up;
+        s.pill_flew = if now - s.polled <= FLIGHT_SEEN {
+            now
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    // The conversation takes over from the plate it grew on in one frame;
+    // its own surface would otherwise fade in as the plate goes, a flash.
+    if versus::grown(s, s.polled, now) {
+        tx.instant();
+    }
+    s.polled = now;
     s.sfx.advance_to(now);
-    if s.ready_from.is_some_and(|from| now - from >= 0.25) {
+    if s.beat
+        .ready_from()
+        .is_some_and(|from| now - from >= BUILD_SECS)
+    {
         s.sfx.flush_offline_if_requested(now + 1.5);
     }
+    let step = s.step();
     let mut moving = s.sfx.has_pending(now)
         || s.auto_due_at.is_some()
-        || s.live_hold_from.is_some()
-        || (s.interactive_try() && matches!(s.step, Step::Try | Step::TryHeard))
-        || (s.examples_from.is_some() && (s.step < Step::Ready || !s.reduced.get()));
+        || s.live_hold_from().is_some()
+        || (s.interactive_try() && matches!(step, Step::Try | Step::TryHeard))
+        || (s.examples_from.is_some() && (step < Step::Ready || !s.reduced.get()))
+        || (step == Step::Ready && !s.reduced.get() && s.ready_age() < BUILD_SECS);
     moving |= s.dictated.moving();
 
     // The real first run's download comes from Hex (`live::poll`).
@@ -1027,7 +1195,7 @@ pub(super) fn advance_to(s: &mut Onboard, now: f64, tx: &mut Tx) -> bool {
         };
         moving |= s.closed < 1.0;
     }
-    match s.take_from {
+    match s.beat.active_take_from() {
         Some(from) => {
             let elapsed = now - from;
             let done = s.take.finished(elapsed);
@@ -1052,225 +1220,9 @@ fn smooth(u: f32) -> f32 {
     u * u * (3.0 - 2.0 * u)
 }
 
-fn side_chip(
-    p: Paint,
-    key: &str,
-    label: &str,
-    active: bool,
-    on_press: impl Fn(&mut Onboard) + 'static,
-) -> El {
-    let k = p.k;
-    let c = &k.c;
-    row()
-        .key(key.to_string())
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .w_full()
-        .h(26.0)
-        .px(8.0)
-        .gap(7.0)
-        .center_y()
-        .radius(6.0)
-        .fill(if active {
-            c.surface_raised
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .border(
-            p.hair,
-            if active {
-                c.border_base
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
-        .hover(c.hover)
-        .press(c.pressed)
-        .on_press(on_press)
-        .child(el().key("dot").size(5.0, 5.0).radius(2.5).fill(if active {
-            p.text()
-        } else {
-            c.border_base
-        }))
-        .child(
-            text(label)
-                .key("lbl")
-                .font(if active {
-                    k.ty.small_medium
-                } else {
-                    k.ty.small
-                })
-                .color(if active { p.text() } else { p.muted() }),
-        )
-}
-
-fn side_section(p: Paint, key: &str, heading: &str, items: Vec<El>) -> El {
-    let k = p.k;
-    col()
-        .key(key.to_string())
-        .w(SIDE_W)
-        .gap(3.0)
-        .child(
-            text(heading)
-                .key("hdr")
-                .font(TextStyle::new(11.0, 560.0).lh(15.0))
-                .color(p.faint()),
-        )
-        .child(
-            col()
-                .key("box")
-                .w_full()
-                .padding(3.0)
-                .gap(1.0)
-                .radius(k.radius.md)
-                .fill(k.c.bg_base)
-                .border(p.hair, k.c.border_weak)
-                .children(items),
-        )
-}
-
-fn side(s: &Onboard, cx: &mut Cx<Onboard>) -> El {
-    let p = Paint::new(cx.system_dark(), cx.env().scale);
-    let mut out = col().key("onboarding-side").w(SIDE_W).gap(12.0);
-
-    if s.flow == Flow::FirstRun {
-        let step_items = vec![
-            side_chip(
-                p,
-                "step-download",
-                "1 · Setting up",
-                matches!(s.step, Step::Pick | Step::Started | Step::Waiting),
-                Onboard::jump_to_download,
-            ),
-            side_chip(
-                p,
-                "step-demo",
-                "2 · Without / With Hex",
-                matches!(
-                    s.step,
-                    Step::Parked | Step::YourTurn | Step::Hearing | Step::Heard | Step::Done
-                ),
-                Onboard::jump_to_demo,
-            ),
-            side_chip(
-                p,
-                "step-perms",
-                "3 · Permissions",
-                s.step == Step::Permissions,
-                Onboard::jump_to_permissions,
-            ),
-            side_chip(
-                p,
-                "step-try",
-                "4 · Your turn (live)",
-                matches!(s.step, Step::Try | Step::TryHearing | Step::TryHeard),
-                Onboard::jump_to_try,
-            ),
-            side_chip(
-                p,
-                "step-ready",
-                "5 · Hex is ready",
-                s.step == Step::Ready,
-                Onboard::jump_to_ready,
-            ),
-        ];
-        out = out.child(side_section(p, "steps-sec", "Jump to step", step_items));
-        out = out.child(motion_controls(p, s));
-    }
-
-    if matches!(s.flow, Flow::FirstRun | Flow::Versus) {
-        let sound_items = KeySoundStyle::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, style)| {
-                side_chip(
-                    p,
-                    &format!("snd-{i}"),
-                    style.name(),
-                    s.sfx.style == style,
-                    move |s: &mut Onboard| s.choose_key_sound(style),
-                )
-            })
-            .collect();
-        out = out.child(side_section(
-            p,
-            "sounds-sec",
-            "Typing key sound (click to hear)",
-            sound_items,
-        ));
-    }
-
-    let note = if s.interactive_try() {
-        "On Your turn, hold ⌥ and speak into your Mac's mic — your running Hex pastes your real words into the card."
-    } else {
-        "English: Parakeet Unified English, 731 MB, streams. French: Parakeet v3, 740 MB."
-    };
-    out.child(
-        text(note)
-            .key("side-note")
-            .font(p.k.ty.small)
-            .color(p.muted())
-            .wrap()
-            .w(SIDE_W),
-    )
-}
-
-fn motion_controls(p: Paint, s: &Onboard) -> El {
-    use super::super::lists::slider_in;
-    let m = s.motion;
-    col()
-        .key("motion-controls")
-        .gap(10.0)
-        .child(slider_in(
-            p,
-            "motion-enter",
-            "Rise",
-            (m.enter - 0.2) / 0.4,
-            format!("{:.2} s", m.enter),
-            SIDE_W,
-            |s: &mut Onboard, v, _| s.motion.enter = 0.2 + v * 0.4,
-        ))
-        .child(slider_in(
-            p,
-            "motion-exit",
-            "Leave",
-            (m.exit - 0.15) / 0.25,
-            format!("{:.2} s", m.exit),
-            SIDE_W,
-            |s: &mut Onboard, v, _| s.motion.exit = 0.15 + v * 0.25,
-        ))
-        .child(slider_in(
-            p,
-            "motion-travel",
-            "Travel",
-            m.travel / 20.0,
-            format!("{:.0} pt", m.travel),
-            SIDE_W,
-            |s: &mut Onboard, v, _| s.motion.travel = v * 20.0,
-        ))
-        .child(slider_in(
-            p,
-            "motion-stagger",
-            "Stagger",
-            m.stagger / 0.08,
-            format!("{:.0} ms", m.stagger * 1000.0),
-            SIDE_W,
-            |s: &mut Onboard, v, _| s.motion.stagger = v * 0.08,
-        ))
-        .child(slider_in(
-            p,
-            "motion-keyboard",
-            "Keyboard",
-            (m.keyboard - 0.35) / 0.65,
-            format!("{:.2} s", m.keyboard),
-            SIDE_W,
-            |s: &mut Onboard, v, _| s.motion.keyboard = 0.35 + v * 0.65,
-        ))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::fixture::ANSWER_JAY;
     use super::*;
 
     fn run(flow: Flow, speech: Speech) -> Onboard {
@@ -1278,6 +1230,25 @@ mod tests {
         s.speech = speech;
         s.examples_from = Some(0.0);
         s
+    }
+
+    #[test]
+    fn a_run_resumed_at_setup_asks_only_for_what_is_missing() {
+        let resumed = |mic: bool, granted: bool| {
+            let mut s = run(Flow::FirstRun, Speech::AfterDownload);
+            s.mic_granted = mic;
+            s.granted = granted;
+            s.resume_setup();
+            s.step()
+        };
+        assert_eq!(resumed(false, false), Step::Microphone);
+        assert_eq!(resumed(true, false), Step::Accessibility);
+        // Linux and Windows ask for no permissions: no Accessibility card.
+        assert_eq!(
+            resumed(true, true),
+            Step::Waiting,
+            "the model still downloads"
+        );
     }
 
     #[test]
@@ -1305,7 +1276,11 @@ mod tests {
         let mut s = run(Flow::Shout, Speech::AfterDownload);
         s.pick(Language::Other);
         assert!(!s.streams());
-        s.take_from = Some(0.0);
+        park(&mut s, 0.0);
+        if let Some(demo) = s.beat.demo_mut() {
+            demo.enter_your_turn(0.0);
+        }
+        hear(&mut s, 0.0);
         let mut tx = Tx::default();
         poll(&mut s, 0.8, &mut tx);
         assert_eq!(s.partial, "");
@@ -1328,43 +1303,383 @@ mod tests {
     fn live_try_pauses_and_completes_when_real_words_paste_in() {
         let mut s = Onboard::new(Flow::FirstRun);
         s.jump_to_try();
-        assert_eq!(s.step, Step::Try);
+        assert_eq!(s.step(), Step::Try);
         s.practice.text = "Testing live dictation in Hex.".into();
         let mut tx = Tx::default();
         s.on_practice_change(&mut tx);
-        assert_eq!(s.step, Step::TryHeard);
+        assert_eq!(s.step(), Step::TryHeard);
         s.press_continue();
-        assert_eq!(s.step, Step::Ready);
+        assert_eq!(s.step(), Step::Accessibility);
+    }
+
+    #[test]
+    fn the_practice_goes_straight_to_ready_once_both_permissions_are_on() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.granted = true;
+        s.jump_to_try();
+        s.practice.text = "Testing live dictation in Hex.".into();
+        s.on_practice_change(&mut Tx::default());
+        s.press_continue();
+        assert_eq!(s.step(), Step::Ready);
+    }
+
+    #[test]
+    fn the_conversation_opens_in_place_and_jay_arrives_in_it() {
+        use crate::feedback::{OnboardingTone, Tone};
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.had_model = true;
+        s.begin_live(0.0);
+        let mut tx = Tx::default();
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.step(), Step::Parked);
+        assert!(!versus::waiting_to_start(&s), "no row to click");
+        let opened = s.scene.lead_in();
+        assert_eq!(s.typing_from(), Some(opened));
+        // Empty as it comes on, then Jay's question lands in it, each line
+        // with its sound, and he types again.
+        assert_eq!(s.scene.shown(-opened), 0);
+        assert_eq!(s.scene.shown(-0.2), 2);
+        assert!(s.scene.dots(-0.2).is_some());
+        poll(&mut s, opened - 0.01, &mut tx);
+        let incoming = s
+            .sfx
+            .fired_cues()
+            .iter()
+            .filter(|&&(at, t, _)| at < opened && t == Tone::Onboarding(OnboardingTone::Incoming))
+            .count();
+        assert_eq!(incoming, 2);
+        let end = opened + s.scene.duration();
+        poll(&mut s, end - 0.05, &mut tx);
+        assert_eq!(s.step(), Step::Parked);
+        poll(&mut s, end + COMEDY_HOLD + 0.01, &mut tx);
+        assert_eq!(s.step(), Step::YourTurn);
+    }
+
+    #[test]
+    fn with_hex_plays_itself_after_without_hex_then_asks_for_the_microphone() {
+        use crate::feedback::{OnboardingTone, Tone};
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.had_model = true;
+        s.begin_live(0.0);
+        let mut tx = Tx::default();
+        poll(&mut s, 30.0, &mut tx);
+        let mut now = 30.0;
+        let mut shortcut = None;
+        let mut steps = vec![s.step()];
+        while now < 120.0 && s.step() != Step::Microphone {
+            poll(&mut s, now, &mut tx);
+            if s.step() == Step::Hearing {
+                shortcut.get_or_insert(now);
+            }
+            if steps.last() != Some(&s.step()) {
+                steps.push(s.step());
+            }
+            now += 0.05;
+        }
+        assert_eq!(
+            steps,
+            [
+                Step::Parked,
+                Step::YourTurn,
+                Step::Hearing,
+                Step::Heard,
+                Step::Microphone
+            ],
+            "nothing asked of the user on the way"
+        );
+        // From `⌥` going down to the microphone, polled every 0.05 s: the
+        // demo, then the end of the scene held for a beat.
+        let with_hex = now - shortcut.unwrap();
+        assert!(
+            with_hex <= super::super::triumph::MAX_SECS + ENDING_HOLD + 0.1,
+            "{with_hex:.1} s"
+        );
+        let demo = versus::hex_done_secs(&s);
+        assert!(with_hex >= demo + ENDING_HOLD - 0.1, "{with_hex:.1} s");
+        let fired = |tone: Tone| s.sfx.fired_cues().iter().any(|&(_, t, _)| t == tone);
+        assert!(fired(Tone::Onboarding(OnboardingTone::ShortcutDown)));
+        assert!(
+            s.sfx
+                .fired_cues()
+                .iter()
+                .any(|(_, t, _)| matches!(t, Tone::Onboarding(OnboardingTone::Triumph(_))))
+        );
+    }
+
+    #[test]
+    fn the_first_run_asks_for_the_microphone_then_plays_then_asks_for_accessibility() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.speech = Speech::AfterDownload;
+        s.scripted_try = true;
+        s.begin_live(0.0);
+        let mut tx = Tx::default();
+        let mut steps = vec![s.step()];
+        let mut now = 0.0;
+        while now < 120.0 && s.step() != Step::Ready {
+            poll(&mut s, now, &mut tx);
+            if steps.last() != Some(&s.step()) {
+                steps.push(s.step());
+            }
+            now += 0.05;
+        }
+        let order: Vec<Step> = [
+            Step::Parked,
+            Step::Heard,
+            Step::Microphone,
+            Step::Try,
+            Step::Accessibility,
+            Step::Ready,
+        ]
+        .into_iter()
+        .filter(|step| steps.contains(step))
+        .collect();
+        assert_eq!(order.len(), 6, "{steps:?}");
+        let at = |step| steps.iter().position(|s| *s == step).unwrap();
+        assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{steps:?}");
+    }
+
+    #[test]
+    fn the_autoplaying_story_plays_the_game_and_reaches_ready_by_itself() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.speech = Speech::AfterDownload;
+        s.rehearsal = Some(Rehearsal::new(true));
+        s.autoplay = true;
+        s.manual_override = true;
+        s.auto_due_at = begin_first_run(&mut s, 0.0);
+        let mut tx = Tx::default();
+        let mut now = 0.0;
+        let mut played = false;
+        while now < 150.0 && s.step() != Step::Ready {
+            poll(&mut s, now, &mut tx);
+            played |= s.game().is_some();
+            now += 1.0 / 60.0;
+        }
+        assert!(played);
+        assert_eq!(s.step(), Step::Ready);
+        assert!(now < 120.0, "{now}");
+        let triumphs = s
+            .sfx
+            .fired_cues()
+            .iter()
+            .filter(|(_, t, _)| {
+                matches!(
+                    t,
+                    crate::feedback::Tone::Onboarding(crate::feedback::OnboardingTone::Triumph(_))
+                )
+            })
+            .count();
+        assert_eq!(
+            triumphs, 2,
+            "`With Hex`'s payoff and the game's first score card"
+        );
+    }
+
+    #[test]
+    fn the_slow_download_story_plays_a_sketch_then_the_game() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.speech = Speech::AfterDownload;
+        s.rehearsal = Some(Rehearsal::new(true));
+        s.autoplay = true;
+        s.download_secs = SKETCH_DOWNLOAD_SECS;
+        s.manual_override = true;
+        s.auto_due_at = begin_first_run(&mut s, 0.0);
+        let mut tx = Tx::default();
+        let mut now = 0.0;
+        let (mut waiting, mut sketch, mut done, mut tried) = (None, None, None, None);
+        while now < 200.0 && s.step() != Step::Ready {
+            poll(&mut s, now, &mut tx);
+            if s.step() == Step::Waiting {
+                waiting.get_or_insert(now);
+            }
+            if super::super::sketches::playing(&s) {
+                sketch.get_or_insert(now);
+            }
+            if s.download.is_some_and(|d| d.done()) {
+                done.get_or_insert(now);
+            }
+            if s.step() == Step::Try {
+                tried.get_or_insert(now);
+            }
+            now += 1.0 / 60.0;
+        }
+        assert!(waiting.is_some(), "Almost ready waits for the model");
+        let (sketch, done, tried) = (sketch.unwrap(), done.unwrap(), tried.unwrap());
+        assert!(sketch < done && done < tried, "the model lands mid-sketch");
+        assert_eq!(s.step(), Step::Ready);
+        // Every beat keeps its sound, the sketch's hand-off to the game too.
+        use crate::feedback::{OnboardingTone, Tone};
+        let fired = s.sfx.fired_cues();
+        let sounds = |from: f64, to: f64, tone: fn(Tone) -> bool| {
+            fired
+                .iter()
+                .any(|&(at, t, _)| at >= from && at < to && tone(t))
+        };
+        assert!(sounds(0.0, waiting.unwrap(), |t| matches!(
+            t,
+            Tone::Onboarding(OnboardingTone::Key(..))
+        )));
+        assert!(sounds(sketch, done, |t| matches!(
+            t,
+            Tone::Onboarding(OnboardingTone::Key(..))
+        )));
+        for tone in [
+            |t| matches!(t, Tone::Onboarding(OnboardingTone::ShortcutDown)),
+            |t| matches!(t, Tone::Onboarding(OnboardingTone::Word(_))),
+            |t| matches!(t, Tone::Onboarding(OnboardingTone::Burn)),
+            |t| matches!(t, Tone::Onboarding(OnboardingTone::Triumph(_))),
+        ] as [fn(Tone) -> bool; 4]
+        {
+            assert!(sounds(tried, now, tone));
+        }
+        let longest = fired
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0, w[0].0))
+            .fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a });
+        assert!(
+            longest.0 < 8.0,
+            "{:.1} s silent from {:.1} s",
+            longest.0,
+            longest.1
+        );
+    }
+
+    #[test]
+    fn skip_shows_two_seconds_in_and_leaves_the_comedy() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.had_model = true;
+        s.begin_live(0.0);
+        let mut tx = Tx::default();
+        poll(&mut s, 30.0, &mut tx);
+        let opened = 30.0 + s.scene.lead_in();
+        poll(&mut s, opened + 1.0, &mut tx);
+        assert!(!versus::skippable(&s));
+        assert!(!s.skip_scene());
+        poll(&mut s, opened + 2.1, &mut tx);
+        assert!(versus::skippable(&s));
+        assert!(s.skip_scene());
+        assert!(matches!(
+            s.step(),
+            Step::Microphone | Step::Accessibility | Step::Waiting | Step::Try
+        ));
+    }
+
+    #[test]
+    fn skip_leaves_with_hex_too() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.had_model = true;
+        s.begin_live(0.0);
+        let mut tx = Tx::default();
+        poll(&mut s, 30.0, &mut tx);
+        let mut now = 30.0;
+        while now < 120.0 && s.step() != Step::Heard {
+            poll(&mut s, now, &mut tx);
+            now += 0.05;
+        }
+        assert!(versus::skippable(&s));
+        assert!(s.skip_scene());
+        assert_eq!(s.step(), Step::Microphone);
+    }
+
+    #[test]
+    fn a_retimed_scene_plays_at_its_new_length() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        let before = s.scene.duration();
+        s.timing.freeze += 1.0;
+        s.retime();
+        assert!((s.scene.duration() - before - 1.0).abs() < 1e-9);
     }
 
     #[test]
     fn reduced_motion_does_not_suppress_onboarding_sounds() {
-        let simulate = |reduced: bool| -> Vec<(f64, crate::feedback::Tone)> {
+        let simulate = |reduced: bool| -> Vec<(f64, crate::feedback::Tone, u8)> {
             let mut s = Onboard::new(Flow::FirstRun);
             s.speech = Speech::AfterDownload;
             s.scripted_try = true;
             s.reduced.set(reduced);
-            s.pick(s.wants);
-            s.sfx.on_download_start(0.0);
-            let mut now = DOWNLOAD_HOLD;
+            s.begin_live(0.0);
             let mut tx = Tx::default();
-            for _ in 0..20 {
+            let mut now = 0.0;
+            while now < 90.0 && s.step() != Step::Ready {
                 poll(&mut s, now, &mut tx);
-                let Some(wait) = first_run_next(&mut s, now) else {
-                    poll(&mut s, now + 0.3, &mut tx);
-                    break;
-                };
-                now += wait;
+                now += 0.05;
             }
+            poll(&mut s, now + 0.3, &mut tx);
+            assert_eq!(s.step(), Step::Ready);
             s.sfx.fired_cues().to_vec()
         };
         let full = simulate(false);
         let reduced = simulate(true);
-        assert_eq!(full, reduced);
+        // The one exception: Reduced Motion shows the ready logo already
+        // built, so only its last note sounds.
+        let build = |t: &crate::feedback::Tone| {
+            matches!(
+                t,
+                crate::feedback::Tone::Onboarding(crate::feedback::OnboardingTone::Build(_))
+            )
+        };
+        let before = |cues: &[(f64, crate::feedback::Tone, u8)]| -> Vec<_> {
+            cues.iter().filter(|(_, t, _)| !build(t)).copied().collect()
+        };
+        assert_eq!(before(&full), before(&reduced));
+        let notes = |cues: &[(f64, crate::feedback::Tone, u8)]| -> Vec<_> {
+            cues.iter()
+                .filter(|(_, t, _)| build(t))
+                .map(|&(_, t, _)| t)
+                .collect()
+        };
+        assert_eq!(notes(&full).len(), 3);
+        assert_eq!(
+            notes(&reduced),
+            [crate::feedback::Tone::Onboarding(
+                crate::feedback::OnboardingTone::Build(2)
+            )]
+        );
         assert!(
             full.len() >= 35,
             "expected full sound track, got {}",
             full.len()
         );
+    }
+
+    #[test]
+    fn jumping_between_beats_drops_previous_beat_clocks_and_flags() {
+        let mut s = Onboard::new(Flow::FirstRun);
+        s.had_model = true;
+        s.now = 10.0;
+        s.jump_to_demo();
+        s.open_scene();
+        if let Some(demo) = s.beat.demo_mut() {
+            demo.enter_your_turn(12.0);
+            demo.enter_hearing(13.0);
+            demo.sent_seen = 3;
+            demo.hex_seen = true;
+        }
+        assert!(s.typing_from().is_some());
+        assert!(s.beat.active_take_from().is_some());
+
+        // Jumping to Download drops demo clocks and take_from.
+        s.now = 14.0;
+        s.back_to_download();
+        assert_eq!(s.step(), Step::Started);
+        assert!(s.demo().is_none());
+        assert!(s.typing_from().is_none());
+        assert!(s.beat.active_take_from().is_none());
+
+        // Jumping to Practice gives a clean Try beat with no leaked demo take.
+        s.now = 15.0;
+        s.jump_to_try();
+        assert_eq!(s.step(), Step::Try);
+        assert_eq!(s.practice_take_from(), None);
+        assert_eq!(s.hud_from(), Some(15.0));
+        s.set_live_hold_from(Some(16.0));
+
+        // Jumping to Ready drops practice hold, game, and hud_from.
+        s.now = 17.0;
+        s.jump_to_ready();
+        assert_eq!(s.step(), Step::Ready);
+        assert_eq!(s.live_hold_from(), None);
+        assert!(s.game().is_none());
+        assert_eq!(s.hud_from(), None);
+        assert_eq!(s.ready_age(), 0.0);
     }
 }

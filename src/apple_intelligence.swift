@@ -28,6 +28,12 @@ private struct BridgeChapterLines: Codable {
     let lines: [Int]
 }
 
+/// One cleaned dictation: plain text out, wrapped so Rust decodes it the way
+/// it decodes every other bridge answer.
+private struct BridgeText: Codable {
+    let text: String
+}
+
 /// Distinguishes an oversized prompt so Rust can shorten the excerpt once.
 private let contextWindowMarker = "context-window:"
 /// A refused or guardrail-blocked transcript, which retrying won't change.
@@ -97,6 +103,36 @@ private func respond<Content: Generable>(
     }
 }
 
+/// One plain-text pass: a cleaned or restyled transcript, with no guided
+/// structure. The answer is the model's own words, so a caller judges it
+/// before using it. `temperature` lets a caller ask for more variation than
+/// the cleanup's 0.2.
+@available(macOS 26.0, *)
+private func respondText(
+    instructions: String,
+    prompt: String,
+    temperature: Double,
+    maximumResponseTokens: Int
+) async throws -> String {
+    let model = SystemLanguageModel(
+        useCase: .general,
+        guardrails: .permissiveContentTransformations
+    )
+    let session = LanguageModelSession(model: model, instructions: instructions)
+    do {
+        return try await session.respond(
+            to: prompt,
+            options: GenerationOptions(temperature: temperature, maximumResponseTokens: maximumResponseTokens)
+        ).content
+    } catch LanguageModelSession.GenerationError.exceededContextWindowSize(let context) {
+        throw BridgeError("\(contextWindowMarker) \(context.debugDescription)")
+    } catch LanguageModelSession.GenerationError.refusal(_, let context) {
+        throw BridgeError("\(refusalMarker) \(context.debugDescription)")
+    } catch LanguageModelSession.GenerationError.guardrailViolation(let context) {
+        throw BridgeError("\(refusalMarker) \(context.debugDescription)")
+    }
+}
+
 @available(macOS 26.0, *)
 private func generate(instructions: String, prompt: String, titleOnly: Bool) async throws -> BridgeNotes {
     let model = SystemLanguageModel(
@@ -121,6 +157,10 @@ private func generate(instructions: String, prompt: String, titleOnly: Bool) asy
         return BridgeNotes(title: response.content.title, summary: response.content.summary)
     } catch LanguageModelSession.GenerationError.exceededContextWindowSize(let context) {
         throw BridgeError("\(contextWindowMarker) \(context.debugDescription)")
+    } catch LanguageModelSession.GenerationError.refusal(_, let context) {
+        throw BridgeError("\(refusalMarker) \(context.debugDescription)")
+    } catch LanguageModelSession.GenerationError.guardrailViolation(let context) {
+        throw BridgeError("\(refusalMarker) \(context.debugDescription)")
     }
 }
 #endif
@@ -138,13 +178,17 @@ private final class BlockingResult<Value: Sendable>: @unchecked Sendable {
     }
 }
 
+/// Runs `operation` and waits at most `timeout` for it. Meeting work runs at
+/// utility priority; a dictation's pass, which a person waits on to paste,
+/// asks for `.userInitiated`.
 private func blocking<Value: Sendable>(
     timeout: TimeInterval,
+    priority: TaskPriority = .utility,
     _ operation: @escaping @Sendable () async throws -> Value
 ) -> Result<Value, Error> {
     let semaphore = DispatchSemaphore(value: 0)
     let result = BlockingResult<Value>()
-    let task = Task.detached(priority: .utility) {
+    let task = Task.detached(priority: priority) {
         do {
             result.store(.success(try await operation()))
         } catch {
@@ -194,6 +238,12 @@ public func hexAppleIntelligenceAvailability() -> Int32 {
 @_cdecl("hex_apple_intelligence_context_size")
 public func hexAppleIntelligenceContextSize() -> Int {
     #if canImport(FoundationModels)
+    // `contextSize` arrived with the macOS 26.4 SDK (Swift 6.3). An older
+    // Xcode then builds without it and reports no context size, and the Rust
+    // excerpt budget falls back to the on-device model's documented
+    // 4,096-token window (`meeting/notes.rs`'s `FALLBACK_CONTEXT_TOKENS`), so
+    // notes still work.
+    #if compiler(>=6.3)
     guard #available(macOS 26.0, *) else { return 0 }
     // `contextSize` became `async throws` in the macOS 26.4 SDK. `await` and
     // `try` only warn on an older SDK, so this one form compiles on both.
@@ -205,6 +255,9 @@ public func hexAppleIntelligenceContextSize() -> Int {
         semaphore.signal()
     }
     return semaphore.wait(timeout: .now() + 2) == .success ? box.size : 0
+    #else
+    return 0
+    #endif
     #else
     return 0
     #endif
@@ -253,6 +306,7 @@ private func bridgeCall<Value: Encodable & Sendable>(
     _ prompt: UnsafePointer<CChar>?,
     _ timeoutMs: UInt64,
     _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    priority: TaskPriority = .utility,
     _ operation: @escaping @Sendable (String, String) async throws -> Value
 ) -> UnsafeMutablePointer<CChar>? {
     guard let instructions, let prompt else {
@@ -261,7 +315,7 @@ private func bridgeCall<Value: Encodable & Sendable>(
     }
     let instructionText = String(cString: instructions)
     let promptText = String(cString: prompt)
-    let result = blocking(timeout: TimeInterval(timeoutMs) / 1_000) {
+    let result = blocking(timeout: TimeInterval(timeoutMs) / 1_000, priority: priority) {
         try await operation(instructionText, promptText)
     }
     switch result {
@@ -334,6 +388,66 @@ public func hexAppleIntelligenceChapterLines(
     #else
     writeError(BridgeError("Apple Intelligence requires macOS 26."), to: errorOutput)
     return nil
+    #endif
+}
+
+@_cdecl("hex_apple_intelligence_text")
+public func hexAppleIntelligenceText(
+    _ instructions: UnsafePointer<CChar>?,
+    _ prompt: UnsafePointer<CChar>?,
+    _ temperature: Double,
+    _ timeoutMs: UInt64,
+    _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutablePointer<CChar>? {
+    #if canImport(FoundationModels)
+    guard #available(macOS 26.0, *) else {
+        writeError(BridgeError("Apple Intelligence requires macOS 26."), to: errorOutput)
+        return nil
+    }
+    // Only dictation asks for plain text, and the person is waiting to paste.
+    return bridgeCall(
+        instructions, prompt, timeoutMs, errorOutput, priority: .userInitiated
+    ) { instructions, prompt in
+        let text = try await respondText(
+            instructions: instructions,
+            prompt: prompt,
+            temperature: temperature,
+            maximumResponseTokens: 1024
+        )
+        return BridgeText(text: text)
+    }
+    #else
+    writeError(BridgeError("Apple Intelligence requires macOS 26."), to: errorOutput)
+    return nil
+    #endif
+}
+
+/// How long a prewarmed session is kept. The system unloads the model about
+/// six seconds after its last use, so Rust prewarms again every five seconds
+/// while a dictation records; each session lives just long enough to overlap
+/// the next and is then released.
+private let prewarmHoldNanoseconds: UInt64 = 6_000_000_000
+
+/// Asks the system to load the on-device model, and cache `instructions`, in
+/// the background, so the pass after a dictation finds it ready. Returns at
+/// once; does nothing before macOS 26 or without FoundationModels.
+@_cdecl("hex_apple_intelligence_prewarm")
+public func hexAppleIntelligencePrewarm(_ instructions: UnsafePointer<CChar>?) {
+    #if canImport(FoundationModels)
+    guard #available(macOS 26.0, *), let instructions else { return }
+    let instructionText = String(cString: instructions)
+    Task.detached(priority: .userInitiated) {
+        let session = LanguageModelSession(
+            model: SystemLanguageModel(
+                useCase: .general,
+                guardrails: .permissiveContentTransformations
+            ),
+            instructions: instructionText
+        )
+        session.prewarm()
+        try? await Task.sleep(nanoseconds: prewarmHoldNanoseconds)
+        withExtendedLifetime(session) {}
+    }
     #endif
 }
 

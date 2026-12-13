@@ -1,43 +1,36 @@
 //! The sidebar's update: Restart to update, Download update, or a channel
 //! switch, and under Restart to update what the staged dev build changed.
 
+use super::controls::PushSize;
 use super::sidebar::FOOTER_LINE;
 use super::*;
 
 const SHOWN: usize = 3;
 
-/// An available update, as a secondary button with a dot.
+/// An available update, as a secondary button with a dot, as wide as the
+/// sidebar's items.
 pub(super) fn control(ui: &Ui, p: Paint) -> Option<El> {
-    let action = match ui.view.as_ref().map(|view| &view.update_status) {
-        Some(DesktopUpdateStatus::ReadyToRestart) => Some((
-            tr("Restart to update").to_owned(),
-            DesktopAction::RestartIntoUpdate,
-        )),
-        Some(DesktopUpdateStatus::Available) => {
-            Some((tr("Download update").to_owned(), DesktopAction::OpenUpdate))
-        }
-        Some(DesktopUpdateStatus::SwitchAvailable { channel, version }) => Some((
-            crate::updater::switch_label(channel, version),
-            DesktopAction::ConfirmUpdateSwitch,
-        )),
-        _ => None,
-    };
+    let offer = crate::updater::offer(&ui.view.as_ref()?.update_status)?;
+    let action = offer.action;
+    let label = offer.label.clone();
+    let dot = p.accent();
     // An available update is a state, not the screen's main action.
-    action.map(|(label, action)| {
-        row()
-            .key("sidebar-update-control")
-            .gap(8.0)
-            .pl(6.0)
-            .center_y()
-            .child(controls::status_dot(p.accent()))
-            .child(controls::button(
-                p,
-                "sidebar-update",
-                &label,
-                controls::ButtonKind::Secondary,
-                move |ui: &mut Ui, _| ui.send(Request::Desktop(action.clone())),
-            ))
-    })
+    Some(
+        rune_kit::Button::new(offer.label.clone())
+            .variant(rune_kit::ButtonVariant::Neutral)
+            .label_with(move |font, color| {
+                row()
+                    .key("sidebar-update-control")
+                    .gap(8.0)
+                    .center_y()
+                    .child(controls::status_dot(dot))
+                    .child(text(label).key("label").font(font).color(color))
+            })
+            .on_press(move |ui: &mut Ui| ui.send(Request::Desktop(action.clone())))
+            .build_push(p.k)
+            .key("sidebar-update")
+            .mt(8.0),
+    )
 }
 
 /// Under Download update on Windows, why this Hex can't update itself and
@@ -53,7 +46,7 @@ pub(super) fn blocked(ui: &Ui, p: Paint) -> Option<El> {
             .font(p.k.ty.small)
             .color(p.faint())
             .wrap()
-            .mt(6.0)
+            .mt(4.0)
             .px(6.0),
     )
 }
@@ -67,8 +60,7 @@ pub(super) fn notes(ui: &Ui, p: Paint) -> Option<El> {
         .and_then(|notes| list(p, notes))
 }
 
-/// The first few changes and What's new, which opens the build's entry in
-/// the dev changelog.
+/// The first few changes and the release notes for this staged build.
 fn list(p: Paint, notes: &crate::desktop::host::UpdateNotes) -> Option<El> {
     if notes.items.is_empty() {
         return None;
@@ -83,7 +75,7 @@ fn list(p: Paint, notes: &crate::desktop::host::UpdateNotes) -> Option<El> {
         .self_start()
         .radius(p.k.radius.sm)
         .role("link")
-        .label(tr("What's new"))
+        .label(tr("Release notes"))
         .hover(c.hover)
         .press(c.pressed)
         .focusable(true)
@@ -96,7 +88,7 @@ fn list(p: Paint, notes: &crate::desktop::host::UpdateNotes) -> Option<El> {
             }
         })
         .child(
-            text(tr("What's new"))
+            text(tr("Release notes"))
                 .key("label")
                 .font(p.k.ty.small)
                 .color(c.text_muted)
@@ -118,7 +110,7 @@ fn list(p: Paint, notes: &crate::desktop::host::UpdateNotes) -> Option<El> {
     Some(
         col()
             .key("sidebar-update-notes")
-            .mt(6.0)
+            .mt(4.0)
             .gap(2.0)
             .child(link)
             .children(items),

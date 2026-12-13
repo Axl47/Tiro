@@ -25,14 +25,107 @@ pub(crate) struct DesktopTranscriptionSnapshot {
     pub(crate) preparation_stage: Option<ModelPreparationStage>,
     pub(crate) selection: TranscriptionSelection,
     pub(crate) preparing: Option<TranscriptionModelId>,
+    /// Where the loaded model runs; `None` before a load and once it is
+    /// unloaded, and on macOS, which `hex status` leaves out.
+    #[serde(default)]
+    pub(crate) backend: Option<crate::transcription::SpeechBackend>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+/// What the listener card and `hex status` say the listener is doing, on
+/// every OS. Each name is translated, so a new status needs translations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "&'static str", try_from = "String")]
+pub(crate) enum ListenerStatus {
+    #[default]
+    Disabled,
+    Enabling,
+    Enabled,
+    Disabling,
+    CouldNotEnable,
+    ModelRequired,
+    WaitingForSetup,
+    Stopped,
+    Sleeping,
+    Recording,
+    Transcribing,
+}
+
+impl ListenerStatus {
+    pub(crate) const ALL: [Self; 11] = [
+        Self::Disabled,
+        Self::Enabling,
+        Self::Enabled,
+        Self::Disabling,
+        Self::CouldNotEnable,
+        Self::ModelRequired,
+        Self::WaitingForSetup,
+        Self::Stopped,
+        Self::Sleeping,
+        Self::Recording,
+        Self::Transcribing,
+    ];
+
+    /// The English name, the key its translations are found by.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Enabling => "Enabling…",
+            Self::Enabled => "Enabled",
+            Self::Disabling => "Disabling…",
+            Self::CouldNotEnable => "Couldn't enable",
+            Self::ModelRequired => "Model required",
+            Self::WaitingForSetup => "Waiting for setup",
+            Self::Stopped => "Stopped",
+            Self::Sleeping => "Sleeping",
+            Self::Recording => "Recording",
+            Self::Transcribing => "Transcribing",
+        }
+    }
+}
+
+impl From<ListenerStatus> for &'static str {
+    fn from(status: ListenerStatus) -> Self {
+        status.name()
+    }
+}
+
+impl TryFrom<String> for ListenerStatus {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.name() == name)
+            .ok_or_else(|| format!("unknown listener status {name:?}"))
+    }
+}
+
+impl std::fmt::Display for ListenerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DesktopListenerSnapshot {
     pub(crate) running: bool,
-    pub(crate) status: String,
+    /// Running, but its model, microphone, or shortcuts aren't up yet, so the
+    /// shortcut does nothing.
+    #[serde(default)]
+    pub(crate) warming: bool,
+    pub(crate) status: ListenerStatus,
+    /// Why the listener itself could not run (stopped, or its HUD could not
+    /// show). `hex status` treats this as a stopped listener.
     #[serde(default)]
     pub(crate) warning: Option<String>,
+    /// An environment notice while listening (e.g. a missing paste helper),
+    /// never a dictation failure.
+    #[serde(default)]
+    pub(crate) notice: Option<String>,
+    /// The newest failed dictation, for the listener card, after a later
+    /// dictation completed. Never describes the listener itself.
+    #[serde(default)]
+    pub(crate) last_failure: Option<String>,
     #[serde(default)]
     pub(crate) shortcuts: DesktopShortcuts,
     /// The desktop can show its own dialog for Hex's shortcuts.
@@ -143,10 +236,12 @@ mod tests {
     #[test]
     fn older_listener_snapshots_have_no_warning_or_shortcuts() {
         let snapshot: DesktopListenerSnapshot =
-            serde_json::from_str(r#"{"running":true,"status":"Listening"}"#).unwrap();
+            serde_json::from_str(r#"{"running":true,"status":"Enabled"}"#).unwrap();
         assert!(snapshot.running);
-        assert_eq!(snapshot.status, "Listening");
+        assert!(!snapshot.warming);
+        assert_eq!(snapshot.status, ListenerStatus::Enabled);
         assert!(snapshot.warning.is_none());
+        assert!(snapshot.notice.is_none());
         assert_eq!(snapshot.shortcuts, DesktopShortcuts::Unregistered);
     }
 }

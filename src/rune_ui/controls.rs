@@ -3,20 +3,34 @@
 //! select-style menus, buttons, keycaps, and note. Colours,
 //! type, radii, elevation, and motion come from the kit's tokens.
 
+mod keycaps;
+mod modal;
+
+pub(super) use keycaps::*;
+pub(super) use modal::*;
+
 use rune::{
-    Color, Edge, El, LoopSpec, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, row,
-    text,
+    Color, Cursor, El, LoopSpec, SpringPair, TextStyle, Transition, Tx, col, el, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    Placement, SegmentedControl, Select, SelectAppearance, Switch,
+    Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, SegmentedControl, Select,
+    SelectAppearance, Switch,
 };
 
 use super::Ui;
 
 /// Row descriptions and secondary copy.
 pub(super) const DESCRIPTION: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
-const SELECT_WIDTH: f32 = 220.0;
+/// User-content detail titles (such as a meeting's name) and headline stat numbers.
+pub(super) const DISPLAY: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
+/// A document's title where it leads its own column at full width: a
+/// meeting's name over its summary and transcript. Above [`DISPLAY`], and
+/// tracked in a touch as large type wants.
+pub(super) const HEADLINE: TextStyle = TextStyle::new(22.0, 600.0).lh(28.0).tracking(-0.3);
+pub(super) const SELECT_WIDTH: f32 = 220.0;
+/// A select whose rows carry a description: wide enough for a full choice
+/// name beside the hint under it, which takes whatever is left.
+const DESCRIBED_SELECT_WIDTH: f32 = 260.0;
 /// The microphone field, wide enough for "System default" and a faint
 /// "Studio Display Microphone".
 pub(super) const DEVICE_SELECT_WIDTH: f32 = 320.0;
@@ -24,25 +38,46 @@ pub(super) const DEVICE_SELECT_WIDTH: f32 = 320.0;
 /// squeezing the description to a word per line (tiling desktops ignore
 /// the window's 860 px minimum width).
 const COPY_MIN_WIDTH: f32 = 100.0;
-/// An [`icon_row`]'s icon and the gap after it.
-const ICON_LEAD: f32 = 28.0;
 
-/// A settings page's measurements: raised cards of rows under muted
-/// labels. The title, section labels, and row text share the gutter; cards
-/// hang outward by `row_px` on both sides, so row controls end where the
-/// title bar's actions do.
+/// A settings page's and split pane's measurements: raised cards of rows under
+/// muted labels. The title, section labels, cards, and fields share one edge
+/// ([`Metrics::edge`]) on each side, where the title bar's actions end too;
+/// row text sits `row_px` inside its card, on the gutter.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub(super) struct Metrics {
-    /// The page's text edge: the title's, section labels', and rows'.
+    /// The text edge inside cards: a row's icon, text, and control.
     pub(super) gutter: f32,
     pub(super) section_gap: f32,
     /// From a section label to its card.
     pub(super) label_gap: f32,
-    /// A row's text inset inside its card, and how far cards hang past the
+    /// A row's text inset inside its card: from the page's edge to the
     /// gutter.
     pub(super) row_px: f32,
     pub(super) row_h: f32,
     pub(super) row_h_described: f32,
+    /// Pane header height.
+    pub(super) header_h: f32,
+    /// Compact row height (sidebar items, menu rows).
+    pub(super) row_h_compact: f32,
+    /// Two-line list item height in split panes.
+    pub(super) item_h: f32,
+    /// Leading row icon size.
+    pub(super) icon: f32,
+    /// Leading icon column width (icon + gap) in settings rows and list rows.
+    pub(super) icon_lead: f32,
+    /// Fixed list column width in list + detail panes.
+    pub(super) list_w: f32,
+    /// Gap between list column and detail card.
+    pub(super) split_gap: f32,
+    /// Detail card inner padding on all sides.
+    pub(super) detail_pad: f32,
+    /// Fact label column width in detail views.
+    pub(super) fact_label_w: f32,
+    /// Centred empty-state and option copy width.
+    pub(super) copy_w: f32,
+    /// The Meetings setup column: its header, card, and action.
+    pub(super) setup_w: f32,
 }
 
 pub(super) const METRICS: Metrics = Metrics {
@@ -52,25 +87,143 @@ pub(super) const METRICS: Metrics = Metrics {
     row_px: 16.0,
     row_h: 48.0,
     row_h_described: 60.0,
+    header_h: 52.0,
+    row_h_compact: 28.0,
+    item_h: 52.0,
+    icon: 16.0,
+    icon_lead: 28.0,
+    list_w: 320.0,
+    split_gap: 12.0,
+    detail_pad: 24.0,
+    fact_label_w: 120.0,
+    copy_w: 280.0,
+    setup_w: 480.0,
 };
 
-/// A settings page's column of sections: cards hang `row_px` past the
-/// gutter, so their rows' text lands on it.
-pub(super) fn page(key: &str) -> El {
-    col()
-        .key(key)
-        .px(METRICS.gutter - METRICS.row_px)
-        .gap(METRICS.section_gap)
+/// Standard modal sheet widths. A modal keeps its title, labels, and footer
+/// on its rows' text rail: card edge at `gutter - row_px` (16), title, labels,
+/// and footer on `gutter` (32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModalWidth {
+    /// Sounds, Dictation stats.
+    Narrow = 460,
+    /// Calls, Auto-send rules.
+    Medium = 560,
+    /// Shortcut mode, Vocabulary.
+    Wide = 640,
 }
 
-/// A page of free-standing content with no cards, on the gutter itself.
+impl ModalWidth {
+    pub(super) const fn px(self) -> f32 {
+        self as u16 as f32
+    }
+}
+
+/// Shared vertical rhythm and window clearance for modal sheets.
+#[derive(Clone, Copy)]
+pub(super) struct Modal {
+    pub(super) top: f32,
+    pub(super) bottom: f32,
+    pub(super) gap: f32,
+    pub(super) margin: f32,
+}
+
+pub(super) const MODAL: Modal = Modal {
+    top: 20.0,
+    bottom: 16.0,
+    gap: 16.0,
+    margin: 24.0,
+};
+
+/// Unified capsule geometry shared across overlay surfaces (Meetings, Annotate,
+/// and Screenshots). Every nested shape obeys `R_inner = CAPSULE.radius - inset`
+/// and lands on a kit radius token (`xl`, `lg`, `md`).
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct Capsule {
+    pub(crate) radius: f32,
+    pub(crate) window_inset: f32,
+    pub(crate) chip_inset: f32,
+    pub(crate) row_inset: f32,
+    pub(crate) button_inset: f32,
+    pub(crate) row_px: f32,
+    pub(crate) icon: f32,
+    pub(crate) icon_gap: f32,
+    pub(crate) header_h: f32,
+    pub(crate) row_h: f32,
+    pub(crate) row_gap: f32,
+    pub(crate) island_h: f32,
+    pub(crate) banner_h: f32,
+    pub(crate) close: f32,
+    pub(crate) panel_w: f32,
+}
+
+#[allow(dead_code)]
+pub(crate) const CAPSULE: Capsule = Capsule {
+    radius: 14.0,
+    window_inset: 4.0,
+    chip_inset: 4.0,
+    row_inset: 6.0,
+    // One 6 pt inset for rows, buttons and the ✕ box: every inner shape
+    // rounds 8 pt (14 − 6), the capsules' one concentric rule.
+    button_inset: 6.0,
+    row_px: 10.0,
+    icon: 16.0,
+    icon_gap: 8.0,
+    header_h: 36.0,
+    row_h: 32.0,
+    row_gap: 2.0,
+    island_h: 40.0,
+    banner_h: 44.0,
+    close: 28.0,
+    panel_w: 252.0,
+};
+
+#[allow(dead_code)]
+impl Capsule {
+    pub(crate) const fn inner(self, inset: f32) -> f32 {
+        self.radius - inset
+    }
+    pub(crate) const fn text_rail(self) -> f32 {
+        self.row_inset + self.row_px
+    }
+    pub(crate) const fn icon_spine(self) -> f32 {
+        self.text_rail() + self.icon / 2.0
+    }
+    pub(crate) const fn label_rail(self) -> f32 {
+        self.text_rail() + self.icon + self.icon_gap
+    }
+}
+
+// The concentric radius table, checked at compile time.
+const _: () = assert!(CAPSULE.inner(CAPSULE.chip_inset) == 10.0); // radius.xl
+const _: () = assert!(CAPSULE.inner(CAPSULE.row_inset) == 8.0); // radius.lg
+const _: () = assert!(CAPSULE.inner(CAPSULE.button_inset) == 8.0); // radius.lg
+const _: () = assert!(CAPSULE.text_rail() == METRICS.row_px);
+
+impl Metrics {
+    /// The page's edge: where the pane title, section labels, cards, and
+    /// fields start, and where the header's actions end.
+    pub(super) const fn edge(self) -> f32 {
+        self.gutter - self.row_px
+    }
+}
+
+/// A settings page's column of sections, on the page's edge: labels and
+/// cards start on it, and rows' text sits `row_px` inside.
+pub(super) fn page(key: &str) -> El {
+    col().key(key).px(METRICS.edge()).gap(METRICS.section_gap)
+}
+
+/// A page of free-standing content with no cards, on the page's edge as
+/// the title is.
 pub(super) fn bare_page(key: &str) -> El {
-    col().key(key).px(METRICS.gutter).gap(METRICS.section_gap)
+    col().key(key).px(METRICS.edge()).gap(METRICS.section_gap)
 }
 
 /// Everything a control needs to paint itself.
 #[derive(Clone, Copy)]
-pub(super) struct Paint {
+pub(crate) struct Paint {
     pub(super) k: &'static Kit,
     pub(super) hair: f32,
 }
@@ -89,8 +242,52 @@ impl Paint {
             .key("header")
             .role("heading")
             .level(2)
-            .font(self.k.ty.ui_medium.lh(SECTION_LABEL_LINE))
+            .font(self.label())
             .color(self.k.c.text_muted)
+    }
+    /// Pane title, modal title, and kind detail titles.
+    pub(super) fn title(self) -> TextStyle {
+        self.k.ty.body_medium
+    }
+    /// User-content detail titles (such as a meeting's name) and headline stat numbers.
+    #[allow(dead_code)]
+    pub(super) fn display(self) -> TextStyle {
+        DISPLAY
+    }
+    /// Section label above a card and a row's value (value button, borderless select).
+    pub(super) fn label(self) -> TextStyle {
+        self.k.ty.ui_medium.lh(SECTION_LABEL_LINE)
+    }
+    /// Row title and sidebar item.
+    #[allow(dead_code)]
+    pub(super) fn row_title(self) -> TextStyle {
+        self.k.ty.ui
+    }
+    /// List item title, capsule title, capsule primary row, and button label.
+    #[allow(dead_code)]
+    pub(super) fn strong(self) -> TextStyle {
+        self.k.ty.ui_medium
+    }
+    /// Row description, note, detail meta, capsule detail and summary, and empty-state hints.
+    #[allow(dead_code)]
+    pub(super) fn description(self) -> TextStyle {
+        DESCRIPTION
+    }
+    /// List item meta, sidebar footer, and compact hints.
+    #[allow(dead_code)]
+    pub(super) fn meta(self) -> TextStyle {
+        self.k.ty.small
+    }
+    /// Timer, elapsed time, and countdown (`ui_medium` with tabular numerals).
+    #[allow(dead_code)]
+    pub(super) fn clock(self) -> TextStyle {
+        self.tabular(self.k.ty.ui_medium)
+    }
+    /// Applies tabular numerals (`'tnum' 1`) so digits changing in place or
+    /// stacked in a column stay aligned.
+    #[allow(dead_code)]
+    pub(super) fn tabular(self, style: TextStyle) -> TextStyle {
+        style.features("'tnum' 1")
     }
     pub(super) fn text(self) -> Color {
         self.k.c.text_base
@@ -149,20 +346,42 @@ pub(super) fn section(p: Paint, key: &str, title: &str, rows: Vec<impl Into<Card
     col()
         .key(key)
         .gap(METRICS.label_gap)
-        .child(p.section_label(title).mx(METRICS.row_px))
+        .child(p.section_label(title))
         .child(card(p, "card", rows))
 }
 
-/// A [`section`] with a control on its label's line (Advanced, Add). The
+/// A [`section`] with a control on its label's line (a status, Add). The
 /// line keeps the label's height, so a taller control overhangs it rather
-/// than pushing the card down, and the control ends where the rows'
-/// controls do.
+/// than pushing the card down, and the control ends on the card's edge.
 pub(super) fn section_with(
     p: Paint,
     key: &str,
     title: &str,
     accessory: El,
     rows: Vec<impl Into<CardRow>>,
+) -> El {
+    section_line(p, key, title, accessory, rows, 0.0)
+}
+
+/// A [`section_with`] in a modal, whose label line sits on the modal's text
+/// rail, under its title.
+pub(super) fn modal_section_with(
+    p: Paint,
+    key: &str,
+    title: &str,
+    accessory: El,
+    rows: Vec<impl Into<CardRow>>,
+) -> El {
+    section_line(p, key, title, accessory, rows, METRICS.row_px)
+}
+
+fn section_line(
+    p: Paint,
+    key: &str,
+    title: &str,
+    accessory: El,
+    rows: Vec<impl Into<CardRow>>,
+    inset: f32,
 ) -> El {
     col()
         .key(key)
@@ -171,7 +390,7 @@ pub(super) fn section_with(
             row()
                 .key("header-row")
                 .h(SECTION_LABEL_LINE)
-                .mx(METRICS.row_px)
+                .mx(inset)
                 .gap(8.0)
                 .center_y()
                 .child(p.section_label(title).grow(1.0))
@@ -180,7 +399,7 @@ pub(super) fn section_with(
         .child(card(p, "card", rows))
 }
 
-const SECTION_LABEL_LINE: f32 = 16.0;
+pub(super) const SECTION_LABEL_LINE: f32 = 16.0;
 
 /// A raised card of rows with hairline separators between them.
 pub(super) fn card(p: Paint, key: &str, rows: Vec<impl Into<CardRow>>) -> El {
@@ -243,6 +462,19 @@ fn separator(p: Paint, key: String) -> El {
         .a11y_hidden()
 }
 
+/// A folder as a label for the row that chooses it: a path under the home
+/// folder reads from `~` ("~/Pictures/Hex Shots"), else it reads whole.
+pub(super) fn folder_label(folder: &std::path::Path) -> String {
+    crate::app_paths::home_dir()
+        .and_then(|home| {
+            folder
+                .strip_prefix(home)
+                .ok()
+                .map(|relative| format!("~/{}", relative.display()))
+        })
+        .unwrap_or_else(|| folder.display().to_string())
+}
+
 /// A setting: title and optional description on the left, its control on
 /// the right.
 pub(super) fn setting_row(
@@ -277,54 +509,38 @@ pub(super) fn described_row(
     )
 }
 
-/// One numbered step of a how-to card: the number, the title with the
-/// step's keys beside it when it has any, and the description under them.
+/// A row that belongs to the [`icon_row`] above it: its title starts where
+/// that row's title does.
+pub(super) fn nested(row: El) -> El {
+    row.pl(METRICS.row_px + METRICS.icon_lead)
+}
+
+/// One numbered step of a how-to card: the number in its badge, the title,
+/// and the description under it, on a described row's rails.
 #[cfg(hex_capture)]
-pub(super) fn step_row(
-    p: Paint,
-    key: &str,
-    number: usize,
-    title: &str,
-    keys: Option<El>,
-    description: &str,
-) -> El {
-    // As tall as a keycaps tray, so a step with keys lines up with one
-    // without.
-    const LINE: f32 = 28.0;
-    // A fixed width, so every step's copy starts at the same x.
-    let number = row().key("number").w(16.0).h(LINE).center_y().child(
-        text(number.to_string())
-            .font(p.k.ty.ui)
-            .color(p.faint())
-            .a11y_hidden(),
-    );
-    let heading = row()
-        .key("title")
-        .min_h(LINE)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(title)
-                .key("label")
-                .font(p.k.ty.ui)
-                .color(p.text())
-                .a11y_hidden(),
-        )
-        .children(keys);
+pub(super) fn step_row(p: Paint, key: &str, number: usize, title: &str, description: &str) -> El {
+    use super::lists::{lead_mark, step_badge};
     let step = row()
         .key(key)
+        .min_h(METRICS.row_h_described)
         .px(METRICS.row_px)
         .py(8.0)
-        .gap(8.0)
-        .items_start()
+        .center_y()
         .label(title)
-        .child(number)
+        .child(lead_mark(step_badge(p, number)))
         .child(
             col()
                 .key("copy")
                 .grow(1.0)
                 .shrink()
-                .child(heading)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .key("label")
+                        .font(p.k.ty.ui)
+                        .color(p.text())
+                        .a11y_hidden(),
+                )
                 .child(described_copy(description, p.muted())),
         );
     described(step, Some(description.to_string()))
@@ -397,11 +613,11 @@ pub(super) fn icon_described_row(
     )
 }
 
-/// A [`select`]'s field showing its one choice, disabled.
+/// A [`select`] showing its one choice, disabled: the value as a select
+/// draws it, so a fixed choice sits level with the ones beside it.
 pub(super) fn fixed_select(p: Paint, key: &str, name: &str, label: &str) -> El {
     Select::new::<&str>(format!("{key}-field"), &[])
-        .appearance(SelectAppearance::Field)
-        .width(SELECT_WIDTH)
+        .appearance(SelectAppearance::Inline)
         .current(Some(label))
         .disabled(true)
         .trigger(p.k)
@@ -478,7 +694,8 @@ pub(super) fn copy_row_tagged(
     compact: bool,
 ) -> El {
     let m = METRICS;
-    let height = if description.is_some() && !compact {
+    let described = description.is_some();
+    let height = if described && !compact {
         m.row_h_described
     } else {
         m.row_h
@@ -521,20 +738,26 @@ pub(super) fn copy_row_tagged(
         .label(title)
         .child(match glyph {
             None => copy,
-            Some(glyph) => row()
-                .key("lead")
-                .w(COPY_MIN_WIDTH + ICON_LEAD)
-                .min_w(COPY_MIN_WIDTH + ICON_LEAD)
-                .grow(1.0)
-                .gap(ICON_LEAD - 16.0)
-                .center_y()
-                .child(
-                    rune::icon(glyph, 16.0)
-                        .key("icon")
-                        .color(p.k.c.icon_base)
-                        .a11y_hidden(),
-                )
-                .child(copy),
+            Some(glyph) => {
+                let lead = row()
+                    .key("lead")
+                    .w(COPY_MIN_WIDTH + METRICS.icon_lead)
+                    .min_w(COPY_MIN_WIDTH + METRICS.icon_lead)
+                    .grow(1.0)
+                    .gap(METRICS.icon_lead - METRICS.icon);
+                let icon = rune::icon(glyph, METRICS.icon)
+                    .key("icon")
+                    .color(p.k.c.icon_base)
+                    .a11y_hidden();
+                // Level with the title's words, which sit a little under
+                // their line's middle: beside a lone title, and on the
+                // title's line above a description, never between the two.
+                if described {
+                    lead.items_start().child(icon.mt(4.0)).child(copy)
+                } else {
+                    lead.center_y().child(icon.mt(1.0)).child(copy)
+                }
+            }
         })
         .child(control)
 }
@@ -607,9 +830,19 @@ pub(super) fn segmented_tx(
 /// One choice of a [`select`].
 pub(super) struct Choice {
     pub(super) label: String,
-    /// Faint text after the label, such as what a choice resolves to.
+    /// Faint text after the label on the field and under it in the menu,
+    /// such as what a choice resolves to.
     pub(super) detail: Option<String>,
     pub(super) selected: bool,
+    pub(super) choose: Box<dyn Fn(&mut Ui)>,
+}
+
+/// An action after a select's choices, under a separator, such as Select all:
+/// it applies to every choice at once rather than being one of them.
+pub(super) struct SelectAction {
+    /// Ends the menu item's key: `{select key}-{key}`.
+    pub(super) key: &'static str,
+    pub(super) label: String,
     pub(super) choose: Box<dyn Fn(&mut Ui)>,
 }
 
@@ -635,10 +868,30 @@ pub(super) fn select(
         None,
         open,
         choices,
+        Vec::new(),
         toggle,
         layer,
         SELECT_WIDTH,
     )
+}
+
+/// The press that opens a select's menu, telling Rune to reveal the chosen
+/// row: a menu shows only six or seven rows of a long list, so a choice
+/// further down would open below the edge with its check out of sight.
+/// `scope` is the key around that menu's rows, so rows keyed alike
+/// elsewhere never answer for it.
+pub(super) fn revealing_press(
+    open: bool,
+    scope: String,
+    chosen: Option<String>,
+    toggle: impl Fn(&mut Ui) + 'static,
+) -> impl Fn(&mut Ui, &mut Tx) + 'static {
+    move |ui: &mut Ui, tx: &mut Tx| {
+        toggle(ui);
+        if !open && let Some(chosen) = chosen.clone() {
+            tx.scroll_into_view_in(scope.clone(), chosen);
+        }
+    }
 }
 
 /// A [`select`] `width` points wide, for labels such as device names that
@@ -653,37 +906,65 @@ pub(super) fn select_sized(
     detail: Option<&str>,
     open: bool,
     choices: Vec<Choice>,
+    actions: Vec<SelectAction>,
     toggle: impl Fn(&mut Ui) + 'static,
     layer: &mut Vec<El>,
     width: f32,
 ) -> El {
+    let chosen = choices
+        .iter()
+        .position(|choice| choice.selected)
+        .map(|index| format!("{key}-item{index}"));
+    let press = revealing_press(open, format!("{key}-menu"), chosen, toggle);
     let trigger = match detail {
+        // The value and a chevron, as every row's choice is drawn; the
+        // chevron, not the hover fill, ends on the control rail.
         None => Select::new::<&str>(format!("{key}-field"), &[])
-            .appearance(SelectAppearance::Field)
-            .width(width)
+            .appearance(SelectAppearance::Inline)
             .current(Some(label))
             .open(open)
-            .on_toggle(toggle)
             .trigger(p.k)
+            .on_press(press)
             .label(name)
-            .a11y_value(label),
+            .a11y_value(label)
+            .mr(-8.0),
         Some(detail) => detailed_field(p, key, label, detail, open, width)
             .label(name)
-            .on_press(toggle),
+            .on_press(press),
+    };
+    // A described row stacks its hint, so the menu needs room for both.
+    let menu_width = if choices.iter().any(|choice| choice.detail.is_some()) {
+        width.max(DESCRIBED_SELECT_WIDTH)
+    } else {
+        width
     };
     let mut menu = Menu::new(key)
         .trigger(trigger)
         .placement(Placement::BottomEnd)
         .gutter(4.0)
-        .min_width(width)
+        .min_width(menu_width)
         .open(open)
         .on_close(|ui: &mut Ui| ui.open = None);
     for choice in choices {
         let mut item = MenuItem::new(choice.label).checked(choice.selected);
         if let Some(detail) = choice.detail {
-            item = item.shortcut(detail);
+            // A sentence, not a shortcut: the kit puts it on a second line,
+            // so the choice's name keeps the room it needs and only the
+            // detail truncates. As a shortcut it would squeeze the name to
+            // an ellipsis.
+            item = item.description(detail);
         }
         menu = menu.item(item.on_select(move |ui: &mut Ui| (choice.choose)(ui)));
+    }
+    if !actions.is_empty() {
+        menu = menu.separator();
+        for action in actions {
+            menu = menu.item(
+                MenuItem::new(action.label)
+                    .key(format!("{key}-{}", action.key))
+                    .on_select(move |ui: &mut Ui| (action.choose)(ui)),
+            );
+        }
     }
     menu.build(p.k, layer)
 }
@@ -813,6 +1094,19 @@ pub(super) fn button(
     kind: ButtonKind,
     press: impl Fn(&mut Ui, &mut Tx) + 'static,
 ) -> El {
+    button_enabled(p, key, label, kind, true, press)
+}
+
+/// A [`button`] that keeps its place but can't be pressed while `enabled` is
+/// false, so an action with nothing to do never silently does nothing.
+pub(super) fn button_enabled(
+    p: Paint,
+    key: &str,
+    label: &str,
+    kind: ButtonKind,
+    enabled: bool,
+    press: impl Fn(&mut Ui, &mut Tx) + 'static,
+) -> El {
     let variant = match kind {
         ButtonKind::Primary => ButtonVariant::Contrast,
         ButtonKind::Secondary => ButtonVariant::Neutral,
@@ -820,12 +1114,14 @@ pub(super) fn button(
     };
     Button::new(label)
         .variant(variant)
-        .on_press_tx(press)
+        .disabled(!enabled)
+        .on_press(press)
         .build_push(p.k)
         .key(key)
 }
 
 /// An icon-only Secondary button the height of [`button`].
+#[cfg(target_os = "macos")]
 pub(super) fn icon_button(
     p: Paint,
     key: &str,
@@ -833,8 +1129,8 @@ pub(super) fn icon_button(
     label: &str,
     press: impl Fn(&mut Ui) + 'static,
 ) -> El {
-    IconButton::new(icon)
-        .variant(IconButtonVariant::Neutral)
+    rune_kit::IconButton::new(icon)
+        .variant(rune_kit::IconButtonVariant::Neutral)
         .control_size(ControlSize::Large)
         .label(label)
         .on_press(press)
@@ -842,9 +1138,27 @@ pub(super) fn icon_button(
         .key(key)
 }
 
+/// A quiet text action beside a row's control, such as a shortcut's Reset.
+/// Assistive technology reads `label`, which says more than the short `text`.
+pub(super) fn quiet_button(
+    p: Paint,
+    key: &str,
+    text: &str,
+    label: &str,
+    press: impl Fn(&mut Ui) + 'static,
+) -> El {
+    Button::new(text)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(press)
+        .build(p.k)
+        .label(label)
+        .key(key)
+}
+
 /// The type of a row's value: a borderless select's, a [`value_button`]'s.
 pub(super) fn value_font(p: Paint) -> TextStyle {
-    p.k.ty.ui_medium.lh(16.0)
+    p.label()
 }
 
 /// A value that opens something, drawn like the kit's borderless select.
@@ -891,274 +1205,102 @@ pub(super) fn value_button(
         )
 }
 
-/// How a modal's surface enters and leaves: scaled from 0.96 about its
-/// centre, with a fade. Its text scales with its boxes, so the panel moves
-/// as one surface.
-pub(super) fn modal_transition(p: Paint) -> Transition {
-    Transition::scale(0.96).springs(overlay_springs(p))
-}
-
-/// The scrim behind a modal: the surface's springs, fading only.
-pub(super) fn modal_scrim_transition(p: Paint) -> Transition {
-    Transition::opacity().springs(overlay_springs(p))
-}
-
-fn overlay_springs(p: Paint) -> SpringPair {
-    SpringPair::new(p.k.motion.overlay, p.k.motion.overlay)
-}
-
-/// How big a keycap is: `Small` in a row's tray, `Large` in the explainer.
-///
-/// Every key is a low-profile scissor key, after Apple's Magic Keyboard: a
-/// flat face on a cap whose skirt shows below it. A press sinks the face
-/// into the skirt; the key's bounds never change.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum KeySize {
-    Small,
-    Large,
-}
-
-impl KeySize {
-    /// Height, skirt included.
-    pub(super) const fn height(self) -> f32 {
-        match self {
-            Self::Small => 22.0,
-            Self::Large => 28.0,
-        }
-    }
-
-    /// A one-glyph key is square.
-    pub(super) const fn min_width(self) -> f32 {
-        self.height()
-    }
-
-    /// The skirt showing below a key at rest.
-    const fn skirt(self) -> f32 {
-        match self {
-            Self::Small => 1.5,
-            Self::Large => 2.0,
-        }
-    }
-
-    /// A press sinks the face most of the way, leaving a hairline of skirt.
-    const fn travel(self) -> f32 {
-        self.skirt() - KEY_RIM
-    }
-
-    const fn face_radius(self) -> f32 {
-        match self {
-            Self::Small => 4.0,
-            Self::Large => 5.0,
-        }
-    }
-
-    pub(super) fn legend(self) -> TextStyle {
-        match self {
-            Self::Small => TextStyle::new(11.0, 400.0).lh(14.0),
-            Self::Large => TextStyle::new(13.0, 400.0).lh(16.0),
-        }
-    }
-
-    /// Beside the legend on the face.
-    const fn face_padding(self) -> f32 {
-        match self {
-            Self::Small => 6.0,
-            Self::Large => 8.0,
-        }
-    }
-}
-
-/// The cap's rim beside and above the face.
-const KEY_RIM: f32 = 0.5;
-/// A face sinks fast and comes back up a little slower, both without bounce.
-const KEY_DOWN: Spring = Spring::new(0.08, 0.0);
-const KEY_UP: Spring = Spring::new(0.18, 0.0);
-/// Between the keycaps of a chord.
-pub(super) const KEY_GAP: f32 = 3.0;
-/// Between a tray's edge and its keys: a `Small` tray is as tall as a
-/// button.
-pub(super) const TRAY_PADDING: f32 = 3.0;
-
-/// The keys' material, from the theme's tokens: in light a warm off-white
-/// face (the warning cream warms the neutral layers) on a cap that shades
-/// to warm grey; in dark a space-black face on a cap that falls to the
-/// deepest background.
-pub(super) struct KeyMaterial {
-    pub(super) cap_top: Color,
-    pub(super) cap_bottom: Color,
-    pub(super) face: Color,
-    pub(super) ink: Color,
-    /// The tight shadow under the cap and the soft one it casts at rest.
-    pub(super) contact: f32,
-    pub(super) cast: f32,
-}
-
-impl KeyMaterial {
-    pub(super) fn new(k: &Kit) -> Self {
-        let c = &k.c;
-        if k.dark {
-            let face = c.bg_base.mix(c.layer_01, 0.6);
-            Self {
-                cap_top: c.layer_03.mix(c.layer_04, 0.35),
-                cap_bottom: c.bg_deep,
-                face,
-                ink: c.text_base.mix(c.text_faint, 0.15),
-                contact: 0.8,
-                cast: 0.5,
-            }
-        } else {
-            let warm = c.warning.bg;
-            Self {
-                cap_top: c.white,
-                cap_bottom: c.layer_04.mix(c.text_faint, 0.28).mix(c.warning.fg, 0.05),
-                face: c.layer_02.mix(warm, 0.35),
-                ink: c.text_base.mix(c.text_muted, 0.15),
-                contact: 0.2,
-                cast: 0.12,
-            }
-        }
-    }
-}
-
-/// One tray of keys per shortcut: the keys sit in a well recessed into
-/// the surface, lit from above so its top edge falls into shadow. The well
-/// clips its keys, so while it springs to a new shortcut's width they never
-/// poke out over what is beside it.
-pub(super) fn key_tray(
+/// The capsule confirmation block: no icon, title and detail on the 16 pt text
+/// rail, equal-width Keep (neutral) and destructive (danger) buttons at inset
+/// 8 so their radius-6 corners are concentric with the radius-14 shell.
+/// `top` when the header sits above the block so the buttons sit on the free
+/// edge.
+pub(crate) fn capsule_confirm<S: 'static>(
     p: Paint,
-    key: &str,
-    size: KeySize,
-    keys: impl IntoIterator<Item = El>,
+    title: &str,
+    detail: &str,
+    top: bool,
+    disabled: bool,
+    keep: (&str, impl Fn(&mut S, &mut Tx) + 'static),
+    act: (&str, impl Fn(&mut S, &mut Tx) + 'static),
 ) -> El {
-    let k = p.k;
-    let c = &k.c;
-    let (top, bottom, rim, well) = if k.dark {
-        (
-            c.bg_deep,
-            c.bg_base.mix(c.layer_01, 0.7),
-            k.light(0.07),
-            0.6,
-        )
-    } else {
-        (
-            c.layer_04.mix(c.layer_03, 0.35),
-            c.layer_03.mix(c.layer_02, 0.6),
-            k.dark_a(0.07),
-            0.14,
-        )
-    };
-    // Concentric with the caps inside it.
-    let radius = size.face_radius() + KEY_RIM + TRAY_PADDING;
-    row()
-        .key(key)
-        .padding(TRAY_PADDING)
-        .gap(KEY_GAP)
-        .center_y()
-        .radius(radius)
-        .continuous_corners()
-        .clip_rounded(radius)
-        .fill(bottom)
-        .gradient(top, bottom)
-        .border(p.hair.max(0.5), rim)
-        .box_shadow(Shadow {
-            y: 1.0,
-            blur: 2.5,
-            color: k.dark_a(well),
-            inset: true,
-            ..Shadow::default()
-        })
-        .children(keys)
-}
-
-/// A shortcut's keys at rest, in one `Small` tray. Keys a new shortcut
-/// adds rise into the well, and keys it drops leave through its top.
-pub(super) fn keycaps(p: Paint, key: &str, parts: &[String]) -> El {
-    key_tray(
-        p,
-        key,
-        KeySize::Small,
-        parts.iter().enumerate().map(|(index, part)| {
-            keycap(p, index, part, KeySize::Small, false).transition(tray_roll())
-        }),
-    )
-}
-
-/// The width [`keycaps`] draws `parts` at, with `measure` giving a
-/// legend's width.
-#[cfg(hex_capture)]
-pub(super) fn keycaps_width(parts: &[String], measure: impl Fn(&str, TextStyle) -> f32) -> f32 {
-    let size = KeySize::Small;
-    let caps: f32 = parts
-        .iter()
-        .map(|part| {
-            (measure(part, size.legend()) + 2.0 * (size.face_padding() + KEY_RIM))
-                .max(size.min_width())
-        })
-        .sum();
-    caps + KEY_GAP * parts.len().saturating_sub(1) as f32 + 2.0 * TRAY_PADDING
-}
-
-/// In from the well's bottom, out through its top, inside its clip.
-pub(super) fn tray_roll() -> Transition {
-    Transition::push(Edge::Bottom)
-}
-
-/// One key: a face on a cap whose skirt shows below it. A press sinks the
-/// face into the skirt, tightens the cap's shadow and shades the face
-/// toward its bottom edge.
-pub(super) fn keycap(p: Paint, index: usize, label: &str, size: KeySize, down: bool) -> El {
-    let k = p.k;
-    let m = KeyMaterial::new(k);
-    let pressed = if down { 1.0 } else { 0.0 };
-    let travel = size.travel() * pressed;
-    let face_height = size.height() - KEY_RIM - size.skirt();
-    // Shadow offsets never spring, so the resting and pressed casts are two
-    // layers that trade strength.
-    let cast = |y: f32, blur: f32, strength: f32| Shadow {
-        y,
-        blur,
-        color: k.dark_a(m.cast * strength),
-        ..Shadow::default()
-    };
-    let cap = col()
-        .key("cap")
-        .px(KEY_RIM)
-        .pt(KEY_RIM)
-        .pb(size.skirt() - travel)
-        .radius(size.face_radius() + KEY_RIM)
-        .continuous_corners()
-        .fill(m.cap_bottom)
-        .gradient(m.cap_top, m.cap_bottom)
-        .shadow(0.5, 0.5, k.dark_a(m.contact))
-        .box_shadow(cast(size.skirt(), 2.0 * size.skirt(), 1.0 - pressed))
-        .box_shadow(cast(KEY_RIM, 2.0, pressed))
+    fn choice<S: 'static>(
+        p: Paint,
+        key: &'static str,
+        label: &str,
+        variant: ButtonVariant,
+        disabled: bool,
+        press: impl Fn(&mut S, &mut Tx) + 'static,
+    ) -> El {
+        let button = Button::new(label)
+            .variant(variant)
+            .build_push(p.k)
+            .key(key)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0);
+        if disabled {
+            button.disabled(true).opacity(0.5)
+        } else {
+            button
+                .cursor(Cursor::Pointer)
+                .no_window_drag()
+                .on_press(press)
+        }
+    }
+    let (keep_label, on_keep) = keep;
+    let (act_label, on_act) = act;
+    let block = col()
+        .key("confirm")
+        .role("alertdialog")
+        .label(title)
+        .w(CAPSULE.panel_w)
+        .gap(12.0)
         .child(
-            row()
-                .key("face")
-                .min_w(size.min_width() - 2.0 * KEY_RIM)
-                .h(face_height)
-                .px(size.face_padding())
-                .center()
-                .radius(size.face_radius())
-                .continuous_corners()
-                .fill(m.face)
-                .gradient(
-                    k.light(0.03 - 0.03 * pressed),
-                    k.dark_a(0.02 + 0.06 * pressed),
+            col()
+                .key("copy")
+                .px(CAPSULE.text_rail())
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .key("title")
+                        .font(p.strong())
+                        .color(p.text())
+                        .truncate(),
                 )
                 .child(
-                    text(label.to_string())
-                        .key("label")
-                        .font(size.legend())
-                        .color(m.ink),
+                    text(detail)
+                        .key("detail")
+                        .font(p.description())
+                        .color(p.muted())
+                        .truncate(),
                 ),
+        )
+        .child(
+            row()
+                .key("actions")
+                .w_full()
+                .px(CAPSULE.button_inset)
+                .gap(8.0)
+                .child(choice(
+                    p,
+                    "keep",
+                    keep_label,
+                    ButtonVariant::Neutral,
+                    disabled,
+                    on_keep,
+                ))
+                .child(choice(
+                    p,
+                    "act",
+                    act_label,
+                    ButtonVariant::Danger,
+                    disabled,
+                    on_act,
+                )),
         );
-    col()
-        .key(format!("keycap{index}"))
-        .h(size.height())
-        .pt(travel)
-        .motion(if down { KEY_DOWN } else { KEY_UP })
-        .child(cap)
+    // The buttons keep the panel's edge inset; the 4 pt the header leaves
+    // goes between the question and the header.
+    if top {
+        block.pt(4.0).pb(CAPSULE.button_inset)
+    } else {
+        block.pt(CAPSULE.button_inset).pb(4.0)
+    }
 }
 
 /// Decoration: the text beside it says what it means.
@@ -1229,3 +1371,15 @@ impl Highlight {
         true
     }
 }
+
+pub(super) static PLAY: rune::Icon = rune::Icon {
+    name: "hex-play",
+    view: 20.0,
+    body: r#"<path d="M6.5 5.1v9.8c0 .5.5.8.9.5l7.6-4.9c.4-.2.4-.8 0-1L7.4 4.6c-.4-.3-.9 0-.9.5Z" fill="currentColor"/>"#,
+};
+
+pub(super) static PAUSE: rune::Icon = rune::Icon {
+    name: "hex-pause",
+    view: 20.0,
+    body: r#"<rect x="5.5" y="4.5" width="3" height="11" rx="1" fill="currentColor"/><rect x="11.5" y="4.5" width="3" height="11" rx="1" fill="currentColor"/>"#,
+};

@@ -2,10 +2,12 @@ pub(crate) mod app;
 pub(crate) mod audio_control;
 pub(crate) mod context;
 pub(crate) mod dictation;
+pub(crate) mod full_screen;
 pub(crate) mod gpu_fallback;
 pub(crate) mod input;
 pub(crate) mod login_item;
 pub(crate) mod paste;
+pub(crate) mod raw_input;
 pub(crate) mod rune;
 pub(crate) mod vulkan;
 
@@ -15,12 +17,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use color_eyre::Result;
 use color_eyre::eyre::{WrapErr, bail};
 use windows_sys::Win32::System::Console::{
-    FreeConsole, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, SetStdHandle,
+    ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetConsoleMode, GetStdHandle,
+    STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 
 use crate::audio::{AudioInput, AudioInputEvent};
@@ -37,6 +39,7 @@ const DEFAULT_LANGUAGE: &str = "en";
 #[command(
     name = "hex",
     version = crate::VERSION,
+    long_version = option_env!("HEX_LOCAL_LONG_VERSION"),
     about = "Local Hex dictation for Windows",
     long_about = "Local Hex dictation for Windows.\n\n\
         Control commands (status, dictation, settings, model, window, …) drive the one running \
@@ -133,7 +136,7 @@ impl SelectionArgs {
 /// must not load into Hex. Hex's own imports loaded before this, except the
 /// delay-loaded vulkan-1.dll (`vulkan`); Windows, the GPU drivers, and COM
 /// load theirs by full path.
-pub(crate) fn restrict_dll_search() {
+pub(crate) fn restrict_dll_search() -> std::io::Result<()> {
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
     };
@@ -142,11 +145,9 @@ pub(crate) fn restrict_dll_search() {
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
     } == 0
     {
-        eprintln!(
-            "hex: SetDefaultDllDirectories failed: {}",
-            std::io::Error::last_os_error()
-        );
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }
 
 pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
@@ -159,7 +160,7 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
     // Control and read commands talk to the running Hex or read files: no
     // log, lock, or Hex of their own.
     if let Command::Control(command) = command {
-        crate::control::cli::finish(crate::control::cli::run(command));
+        crate::control::cli::finish(crate::control::cli::run(command, Cli::command));
     }
     // A headless render (`--snap`) draws fixtures without starting the
     // runtime or touching the data folder, and prints to the terminal that
@@ -180,6 +181,7 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
     match command {
         Command::App { hidden, .. } => {
             detach_from_console();
+            leave_install_working_directory();
             crate::windows::rune::open(event_path, shutdown, hidden)
         }
         Command::Listen { device, selection } => {
@@ -194,14 +196,15 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
                 fallback_to_default_device: false,
                 ..crate::windows::dictation::WindowsDictationConfig::from_settings(&settings)
             };
-            let _personal_commands =
-                crate::app_settings::transformations_used(&settings.dictation_processing)
-                    .then(|| {
-                        crate::personal_commands::PersonalCommands::start(
-                            config.transformations.clone(),
-                        )
-                    })
-                    .flatten();
+            let _personal_commands = crate::personal_commands::host_needed(
+                crate::personal_commands::custom_transformations_selected(
+                    &settings.dictation_processing,
+                ),
+            )
+            .then(|| {
+                crate::personal_commands::PersonalCommands::start(config.transformations.clone())
+            })
+            .flatten();
             // Settings a foreground listener loaded stay as they are, and
             // only its shortcut drives it.
             crate::windows::dictation::run(
@@ -245,10 +248,70 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
     }
 }
 
+/// hex.exe is a GUI program, so Windows gives it no console of its own and
+/// an Explorer, Start menu, or login launch shows no terminal window. Run
+/// from a terminal, usually through `hex.com` (crates/console), which waits
+/// for it, it joins its parent's console, so Ctrl+C reaches it, and points
+/// any standard handle it wasn't given there, so commands, `--help`, and
+/// startup errors print. Handles it was given (hex.com's, a pipe, a file,
+/// NUL) stay.
+pub(crate) fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, GetFileType,
+        OPEN_EXISTING,
+    };
+    let missing = |id: STD_HANDLE| {
+        // SAFETY: reads this process's standard handle and its type.
+        let handle = unsafe { GetStdHandle(id) };
+        handle.is_null()
+            || handle == INVALID_HANDLE_VALUE
+            || unsafe { GetFileType(handle) } == FILE_TYPE_UNKNOWN
+    };
+    let missing: Vec<_> = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .into_iter()
+        .filter(|&id| missing(id))
+        .collect();
+    // Clear any inherited CTRL_C_IGNORE from a parent spawned with
+    // CREATE_NEW_PROCESS_GROUP so Ctrl+C reaches foreground CLI commands.
+    // SAFETY: restores the default console Ctrl+C handler for this process.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
+    // SAFETY: no pointers; fails when the parent has no console.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return;
+    }
+    for id in missing {
+        let device = if id == STD_INPUT_HANDLE {
+            "CONIN$"
+        } else {
+            "CONOUT$"
+        };
+        let name: Vec<u16> = device.encode_utf16().chain([0]).collect();
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            // SAFETY: hands the console handle to this process's standard slot.
+            unsafe { SetStdHandle(id, handle) };
+        }
+    }
+}
+
 fn detach_from_console() {
-    // The binary also exposes terminal-oriented subcommands, so it cannot use a
-    // crate-wide Windows GUI subsystem. Detach only for the native app: an
-    // Explorer-launched console disappears, while a parent terminal remains.
+    // The native app leaves the terminal it joined (`attach_parent_console`)
+    // once startup errors have had their chance to print there: it outlives
+    // that terminal, whose shell has already moved on.
     // FreeConsole leaves the standard handles holding closed console handle
     // values that Windows soon reuses for unrelated objects, so a later print
     // panics (a read-only file) or writes into whatever file took the value.
@@ -256,15 +319,40 @@ fn detach_from_console() {
     unsafe {
         let console_handles: Vec<_> = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
             .into_iter()
-            .filter(|&id| {
+            .map(|id| (id, GetStdHandle(id)))
+            .filter(|&(_, handle)| {
                 let mut mode = 0;
-                GetConsoleMode(GetStdHandle(id), &mut mode) != 0
+                GetConsoleMode(handle, &mut mode) != 0
             })
             .collect();
-        FreeConsole();
-        for id in console_handles {
+        // Clear std handle slots before freeing the console; condrv closes the
+        // console handles during FreeConsole(), so calling CloseHandle after
+        // FreeConsole() risks STATUS_INVALID_HANDLE or closing a reused handle.
+        for &(id, _) in &console_handles {
             SetStdHandle(id, std::ptr::null_mut());
         }
+        FreeConsole();
+    }
+}
+
+/// Moves the long-lived GUI process's working directory out of its install
+/// folder (`versions\<version>`) so self-updates can prune old version
+/// directories without hitting `ERROR_SHARING_VIOLATION`.
+fn leave_install_working_directory() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return;
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    if cwd.starts_with(exe_dir)
+        && let Some(target) = crate::app_paths::data_dir()
+    {
+        let _ = std::fs::create_dir_all(&target);
+        let _ = std::env::set_current_dir(target);
     }
 }
 
@@ -282,7 +370,7 @@ fn stream_bench(wav: &Path, speed: f64, selection: &TranscriptionSelection) -> R
 
     let engine = crate::transcription::engine::TranscriptionEngine::start(transcriber)?;
     let mut stream = engine
-        .begin()
+        .begin_ignoring_head(0)
         .ok_or_else(|| color_eyre::eyre::eyre!("this model cannot stream on this device"))?;
     let held = samples.len().saturating_sub(3_200);
     let feeding = Instant::now();
@@ -294,7 +382,7 @@ fn stream_bench(wav: &Path, speed: f64, selection: &TranscriptionSelection) -> R
     // The release tail arrives 200 ms after the key goes up.
     std::thread::sleep(Duration::from_secs_f64(0.2 / speed.max(0.01)));
     let streamed = engine
-        .finish(Some(stream), samples)?
+        .finish(Some(stream), None, samples)?
         .wait()
         .map_err(|error| color_eyre::eyre::eyre!(error))?;
 
@@ -397,6 +485,11 @@ fn capture(
                 fail_capture(&events, &device_name, &error)?;
                 bail!(error);
             }
+            AudioInputEvent::StreamReconfigured => {
+                let error = "microphone reconfigured".to_owned();
+                fail_capture(&events, &device_name, &error)?;
+                bail!(error);
+            }
         }
     }
     drop(input);
@@ -412,16 +505,18 @@ fn capture(
     if audio_ms < crate::dictation::MINIMUM_HOLD_DURATION.as_millis() as u64 {
         events.dictation(DictationPhase::Discarded, "")?;
         emit_state(&events, VoiceState::Stopping, &device_name)?;
-        println!("Capture shorter than 300 ms; discarded.");
+        println!(
+            "Capture shorter than {} ms; discarded.",
+            crate::dictation::MINIMUM_HOLD_DURATION.as_millis()
+        );
         return Ok(());
     }
 
     emit_state(&events, VoiceState::Transcribing, &device_name)?;
     events.dictation(DictationPhase::Transcribing, "")?;
     let started = Instant::now();
-    let mut samples = crate::dictation::resample_for_parakeet(&samples, sample_rate);
-    crate::dictation::pad_for_parakeet(&mut samples);
-    let text = match transcriber.transcribe(&samples) {
+    let samples = crate::dictation::resample_for_parakeet(&samples, sample_rate);
+    let text = match transcriber.transcribe_clip(samples) {
         Ok(text) => text.trim().to_string(),
         Err(error) => {
             fail_capture(&events, &device_name, &format!("{error:#}"))?;
@@ -493,6 +588,26 @@ fn fail_capture(events: &EventLog, device: &str, error: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_prints_completion_scripts() {
+        use clap::CommandFactory;
+        use clap_complete::Shell;
+
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "hex", &mut script);
+            let script = String::from_utf8(script).expect("a completion script is UTF-8");
+            assert!(
+                script.contains("dictation"),
+                "{shell:?} script has no dictation"
+            );
+            assert!(
+                script.contains("stream-bench"),
+                "{shell:?} script has no Windows-only stream-bench command"
+            );
+        }
+    }
 
     #[test]
     fn polish_selection_uses_the_multilingual_parakeet_model() {

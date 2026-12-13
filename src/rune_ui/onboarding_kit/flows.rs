@@ -80,6 +80,43 @@ pub(super) fn continue_button(p: Paint, s: &Onboard) -> El {
     button.build_push(p.k).key("continue").transition(arrives())
 }
 
+/// `Skip →`: a quiet way out once the comedy plays.
+pub(super) fn skip_button(p: Paint, s: &Onboard) -> El {
+    let font = p.k.ty.small;
+    let button = Button::new("Skip")
+        .variant(ButtonVariant::GhostFaint)
+        .label_with(move |_, ink| {
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(text("Skip").key("label").font(font).color(ink))
+                .child(icon(&glyphs::ARROW_RIGHT, 12.0).key("arrow").color(ink))
+        });
+    let button = if s.live.is_some() {
+        button.on_press(super::live::on_ui(|s| {
+            s.skip_scene();
+        }))
+    } else {
+        button.on_press(|s: &mut Onboard| {
+            s.skip_scene();
+        })
+    };
+    button
+        .build_small_push(p.k)
+        .key("skip")
+        // The camera's push in swells the keyboard down over it.
+        .opacity(if super::versus::pushed_in(s) {
+            0.0
+        } else {
+            1.0
+        })
+        .opacity_motion(rune::Spring::new(0.2, 0.0))
+        .transition(Transition::opacity().springs(rune::SpringPair::new(
+            rune::Spring::new(0.6, 0.0),
+            rune::Spring::new(0.2, 0.0),
+        )))
+}
+
 fn hold(p: Paint, s: &Onboard, rest: &str) -> El {
     row()
         .key("hold")
@@ -87,12 +124,12 @@ fn hold(p: Paint, s: &Onboard, rest: &str) -> El {
         .center_y()
         .transition(Transition::opacity())
         .child(text("Hold").key("hold").font(LEAD).color(p.muted()))
-        .child(keys(p, "keys", &s.caps, s.step == Step::Hearing))
+        .child(keys(p, "keys", &s.caps, s.step() == Step::Hearing))
         .child(text(rest).key("rest").font(LEAD).color(p.muted()))
 }
 
 fn jay_reply<'a>(s: &'a Onboard, hint: &'a str) -> Reply<'a> {
-    match s.step {
+    match s.step() {
         Step::YourTurn => Reply::Ask {
             keys: &s.caps,
             hint,
@@ -115,7 +152,7 @@ fn example(s: &Onboard, index: usize) -> Reply<'_> {
 }
 
 fn pill_flow(p: Paint, s: &Onboard) -> Vec<El> {
-    if s.step == Step::Ready {
+    if s.step() == Step::Ready {
         return vec![
             top_bar()
                 .justify_center()
@@ -123,15 +160,16 @@ fn pill_flow(p: Paint, s: &Onboard) -> Vec<El> {
             middle().pb(TOP_BAR).child(ready(
                 p,
                 &s.caps,
+                s.toggle,
                 None,
-                s.now,
+                s.ready_age(),
                 s.reduced.get(),
                 s.motion,
                 s.home,
             )),
         ];
     }
-    let parked = s.step >= Step::Parked;
+    let parked = s.step() >= Step::Parked;
     let top = top_bar().justify_end().child(if parked {
         pill(p, download(s), s.closed)
     } else {
@@ -161,7 +199,7 @@ fn pill_flow(p: Paint, s: &Onboard) -> Vec<El> {
     } else {
         "Hex starts listening once the speech model has downloaded."
     };
-    let (key, title, lead) = match s.step {
+    let (key, title, lead) = match s.step() {
         Step::Pick | Step::Started => ("intro", "Talk instead of typing", words),
         Step::Parked if !s.can_hear() => ("wait", "Almost ready", words),
         Step::Heard | Step::Done => (
@@ -171,7 +209,7 @@ fn pill_flow(p: Paint, s: &Onboard) -> Vec<El> {
         ),
         _ => ("turn", "Your turn", "Answer Jay with your voice."),
     };
-    let act = match s.step {
+    let act = match s.step() {
         Step::Pick => language_pick(p, Onboard::pick),
         Step::Started => pill(p, download(s), s.closed),
         Step::Done => continue_button(p, s),
@@ -199,7 +237,7 @@ fn arriving(card: El, index: usize) -> El {
 }
 
 fn fill_flow(p: Paint, s: &Onboard) -> Vec<El> {
-    if s.step == Step::Pick {
+    if s.step() == Step::Pick {
         return vec![
             top_bar(),
             middle()
@@ -215,14 +253,15 @@ fn fill_flow(p: Paint, s: &Onboard) -> Vec<El> {
                 .child(action(language_pick(p, Onboard::pick))),
         ];
     }
-    if s.step == Step::Ready {
+    if s.step() == Step::Ready {
         return vec![
             top_bar(),
             middle().pb(TOP_BAR).child(ready(
                 p,
                 &s.caps,
+                s.toggle,
                 Some(PILL),
-                s.now,
+                s.ready_age(),
                 s.reduced.get(),
                 s.motion,
                 s.home,
@@ -230,7 +269,7 @@ fn fill_flow(p: Paint, s: &Onboard) -> Vec<El> {
         ];
     }
     let d = download(s);
-    let hearing = s.step == Step::Hearing;
+    let hearing = s.step() == Step::Hearing;
     let card = |n: &Notice, index: usize, reply: Reply<'_>| {
         let dim = hearing && n.key != JAY.key;
         arriving(
@@ -315,13 +354,13 @@ fn sentence(p: Paint, s: &Onboard, finished: bool) -> El {
 }
 
 fn shout_flow(p: Paint, s: &Onboard) -> Vec<El> {
-    let parked = s.step >= Step::Parked;
+    let parked = s.step() >= Step::Parked;
     let top = top_bar().justify_end().child(if parked {
         pill(p, download(s), s.closed)
     } else {
         slot()
     });
-    let stage = match s.step {
+    let stage = match s.step() {
         Step::Pick | Step::Started => el().key("empty"),
         Step::Parked | Step::YourTurn => {
             mic_level(p, "mic", 56.0, s.meter.0, s.meter.1, false).transition(arrives())
@@ -335,8 +374,17 @@ fn shout_flow(p: Paint, s: &Onboard) -> Vec<El> {
             .child(mic_level(p, "mic", 20.0, s.meter.0, s.meter.1, true)),
         _ => sentence(p, s, true),
     };
-    let below = match s.step {
-        Step::Ready => ready(p, &s.caps, None, s.now, s.reduced.get(), s.motion, s.home),
+    let below = match s.step() {
+        Step::Ready => ready(
+            p,
+            &s.caps,
+            s.toggle,
+            None,
+            s.ready_age(),
+            s.reduced.get(),
+            s.motion,
+            s.home,
+        ),
         Step::Pick | Step::Started => heading(
             p,
             "intro",
@@ -357,7 +405,7 @@ fn shout_flow(p: Paint, s: &Onboard) -> Vec<El> {
         ),
         _ => heading(p, "turn", "Say anything", "It doesn't have to be good."),
     };
-    let act = match s.step {
+    let act = match s.step() {
         Step::Pick => language_pick(p, Onboard::pick),
         Step::Started => pill(p, download(s), s.closed),
         Step::Parked if !s.can_hear() => el().key("none"),
@@ -379,7 +427,7 @@ fn shout_flow(p: Paint, s: &Onboard) -> Vec<El> {
                     .child(action(act))
                     .child(mic_line(
                         p,
-                        parked && s.can_hear() && s.step < Step::Ready,
+                        parked && s.can_hear() && s.step() < Step::Ready,
                         s.listening_peak(),
                     )),
             ),

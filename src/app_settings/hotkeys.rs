@@ -21,6 +21,20 @@ pub const LEFT_OPTION_MASK: u64 = 0x0000_0020;
 pub const RIGHT_OPTION_MASK: u64 = 0x0000_0040;
 pub const RIGHT_CONTROL_MASK: u64 = 0x0000_2000;
 
+/// Keyboard-page (0x07) usages of the physical keys the macOS raw HID
+/// tracker follows. macOS's HID keyboard filter can rewrite Caps Lock
+/// (0x39) to Right Control (0xE4) before CoreGraphics sees it, so these are
+/// the only evidence of what the keyboard actually holds.
+pub const CAPS_LOCK_USAGE: u16 = 0x39;
+pub const LEFT_CONTROL_USAGE: u16 = 0xE0;
+pub const LEFT_SHIFT_USAGE: u16 = 0xE1;
+pub const LEFT_OPTION_USAGE: u16 = 0xE2;
+pub const LEFT_COMMAND_USAGE: u16 = 0xE3;
+pub const RIGHT_CONTROL_USAGE: u16 = 0xE4;
+pub const RIGHT_SHIFT_USAGE: u16 = 0xE5;
+pub const RIGHT_OPTION_USAGE: u16 = 0xE6;
+pub const RIGHT_COMMAND_USAGE: u16 = 0xE7;
+
 /// Which of a modifier's keys a shortcut holds. `Either` is one key on either side (or both,
 /// as before chords); `Both` is the left and the right key together, such as both Options.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -80,7 +94,7 @@ impl HotkeyModifiers {
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const fn control() -> Self {
         Self {
             control: Some(ModifierSide::Either),
@@ -167,6 +181,18 @@ impl HotkeyModifiers {
             && side_covers(self.shift, required.shift)
             && side_covers(self.command, required.command)
             && (!required.function || self.function)
+    }
+
+    /// Every key `held` names is one these modifiers name too: a
+    /// side-specific binding covers only that side, `Either` covers any,
+    /// and `Both` covers both. `None` names no key. A keyless chord's own
+    /// keys may therefore go down or up one at a time.
+    pub(super) fn covers(self, held: Self) -> bool {
+        side_covers_held(self.control, held.control)
+            && side_covers_held(self.option, held.option)
+            && side_covers_held(self.shift, held.shift)
+            && side_covers_held(self.command, held.command)
+            && (!held.function || self.function)
     }
 
     /// Exactly the keys `required` names are held: no other modifier, and
@@ -293,6 +319,19 @@ pub(super) fn side_covers(held: Option<ModifierSide>, required: Option<ModifierS
     }
 }
 
+/// `held` is one of the keys `allowed` names: `Either` covers any side,
+/// `Both` covers either side or both, and a side-specific binding covers
+/// only itself. Input that names no side counts as covered.
+pub(super) fn side_covers_held(allowed: Option<ModifierSide>, held: Option<ModifierSide>) -> bool {
+    match (allowed, held) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(_), Some(ModifierSide::Either)) => true,
+        (Some(ModifierSide::Either | ModifierSide::Both), Some(_)) => true,
+        (Some(allowed), Some(held)) => allowed == held,
+    }
+}
+
 pub(super) fn side_exact(held: Option<ModifierSide>, required: Option<ModifierSide>) -> bool {
     match (held, required) {
         (None, None) => true,
@@ -331,6 +370,16 @@ pub struct HotkeyKey {
 /// Reserved input codes for the 32 mouse buttons CoreGraphics can report.
 pub(super) const MOUSE_INPUT_CODES: std::ops::Range<u16> = 0x8000..0x8020;
 
+/// macOS's virtual key code for the ISO section key, left of 1 on ISO
+/// keyboards (`kVK_ISO_Section`). Layouts label it § or a dead key such as
+/// `^`, `´`, or `` ` ``.
+pub const ISO_SECTION_KEY_CODE: u16 = 10;
+
+/// macOS's virtual key code for the microphone (dictation) key in a laptop
+/// keyboard's top row, in F5's position. Every press reports it with
+/// SecondaryFn set, and it types nothing.
+pub const MICROPHONE_KEY_CODE: u16 = 176;
+
 impl HotkeyKey {
     /// macOS mouse buttons occupy a separate input-code range, beyond every
     /// native keyboard code used by macOS. A shared trigger code lets keyboard
@@ -356,6 +405,16 @@ impl HotkeyKey {
 
     pub fn is_mouse(&self) -> bool {
         MOUSE_INPUT_CODES.contains(&self.code)
+    }
+
+    /// ⌫ (Backspace) or Delete: macOS's Delete and Forward Delete key codes,
+    /// elsewhere the named keys.
+    pub fn is_erase(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            matches!(self.code, 51 | 117)
+        } else {
+            matches!(self.name().as_str(), "backspace" | "delete")
+        }
     }
 
     /// A key identified by name on Windows and Linux.
@@ -428,6 +487,9 @@ pub(super) fn key_label(name: &str) -> String {
     let name = name.trim();
     if shortcut_repair::is_scroll_lock(name) {
         return "Scroll Lock".into();
+    }
+    if HotkeyKey::caps_lock_name(name) {
+        return "Caps Lock".into();
     }
     // `section`, as `hex settings` may name the § key.
     if name.eq_ignore_ascii_case("section") {
@@ -629,9 +691,14 @@ impl<'de> Deserialize<'de> for HotkeyBinding {
 }
 
 impl Default for HotkeyBinding {
-    /// Option on macOS, Ctrl+Space on Windows, Alt+Space on Linux, and
+    /// Option on macOS, Left Alt on Windows, Alt+Space on Linux, and
     /// Ctrl+Alt+Space on GNOME, whose window menu takes Alt+Space (#723), and
     /// on KDE Plasma, whose KRunner does (#898).
+    ///
+    /// Windows takes one modifier alone, and the left Alt sits under the
+    /// thumb where the Mac's Option does (#2278). It is the left one only:
+    /// Windows sends AltGr as a synthesized Left Ctrl plus Right Alt, and a
+    /// shortcut that took either Alt would press on every AltGr character.
     fn default() -> Self {
         #[cfg(target_os = "macos")]
         let binding = Self {
@@ -639,7 +706,13 @@ impl Default for HotkeyBinding {
             key: None,
         };
         #[cfg(target_os = "windows")]
-        let binding = Self::chord(HotkeyModifiers::control(), "space");
+        let binding = Self {
+            modifiers: HotkeyModifiers {
+                option: Some(ModifierSide::Left),
+                ..HotkeyModifiers::default()
+            },
+            key: None,
+        };
         #[cfg(target_os = "linux")]
         let binding =
             Self::linux_dictation_default(crate::linux::portal::desktop_takes_alt_space());
@@ -737,6 +810,34 @@ impl HotkeyBinding {
         binding
     }
 
+    /// Command-Shift-5, macOS's own screenshot toolbar (Labs › Screenshots
+    /// records with it): the "5" key's ANSI position. Elsewhere
+    /// Control-Shift-5, though nothing records there.
+    pub fn screenshot_record_default() -> Self {
+        #[cfg(target_os = "macos")]
+        let binding = Self {
+            modifiers: HotkeyModifiers {
+                command: Some(ModifierSide::Either),
+                shift: Some(ModifierSide::Either),
+                ..Default::default()
+            },
+            key: Some(HotkeyKey {
+                code: 23,
+                label: "5".into(),
+            }),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let binding = Self::chord(
+            HotkeyModifiers {
+                control: Some(ModifierSide::Either),
+                shift: Some(ModifierSide::Either),
+                ..Default::default()
+            },
+            "5",
+        );
+        binding
+    }
+
     /// Escape, with no modifier.
     pub fn cancel_default() -> Self {
         #[cfg(target_os = "macos")]
@@ -751,20 +852,6 @@ impl HotkeyBinding {
         #[cfg(not(target_os = "macos"))]
         let binding = Self::chord(HotkeyModifiers::default(), "escape");
         binding
-    }
-
-    pub fn paste_meeting_default() -> Self {
-        Self {
-            modifiers: HotkeyModifiers {
-                option: Some(ModifierSide::Either),
-                control: Some(ModifierSide::Either),
-                ..Default::default()
-            },
-            key: Some(HotkeyKey {
-                code: paste_key_code(),
-                label: "V".into(),
-            }),
-        }
     }
 }
 
@@ -899,6 +986,12 @@ impl HotkeyBinding {
             })
     }
 
+    /// ⌫ or Delete with no modifier: the recorder's gesture for turning a
+    /// shortcut off, never a shortcut itself.
+    pub fn is_bare_erase(&self) -> bool {
+        self.modifiers.is_empty() && self.key.as_ref().is_some_and(HotkeyKey::is_erase)
+    }
+
     /// What the input layers match. On macOS a letter key follows its
     /// letter: its keycap shows the letter, so it matches the key that types
     /// it on the layout published now, and keeps its recorded key when the
@@ -1020,6 +1113,14 @@ impl RuntimeHotkey {
         modifiers_from_flags(flags).contains(self.modifiers)
     }
 
+    /// Every modifier `flags` names is one this binding names too, sides
+    /// included: a keyless chord's own keys may go down or up one at a time
+    /// without becoming a different modifier.
+    pub fn covers_modifiers(self, flags: u64) -> bool {
+        let flags = self.without_implied_function(flags);
+        self.modifiers.covers(modifiers_from_flags(flags))
+    }
+
     /// The device flags of each modifier the binding holds on both sides,
     /// whose two keys must go down together (`suppression`).
     pub fn both_sides_masks(self) -> impl Iterator<Item = (u64, u64)> {
@@ -1048,13 +1149,14 @@ impl RuntimeHotkey {
 }
 
 /// macOS virtual key codes whose events always carry SecondaryFn: F1–F20,
-/// the arrows, Home, End, Page Up, Page Down, Forward Delete, and Help.
+/// the arrows, Home, End, Page Up, Page Down, Forward Delete, and Help, plus
+/// the microphone (dictation) key on laptop keyboards.
 pub(super) fn key_reports_function_flag(code: u16) -> bool {
     const CODES: [u16; 30] = [
         122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
         123, 124, 125, 126, 115, 119, 116, 121, 117, 114,
     ];
-    CODES.contains(&code)
+    CODES.contains(&code) || code == MICROPHONE_KEY_CODE
 }
 
 pub fn modifiers_from_flags(flags: u64) -> HotkeyModifiers {
@@ -1093,36 +1195,165 @@ pub(super) fn side_from_flags(
     }
 }
 
+/// The bit [`PhysicalModifierKeys`] keeps for a tracked keyboard-page usage.
+pub const fn physical_key_bit(usage: u16) -> Option<u8> {
+    match usage {
+        CAPS_LOCK_USAGE => Some(0),
+        LEFT_CONTROL_USAGE => Some(1),
+        LEFT_SHIFT_USAGE => Some(2),
+        LEFT_OPTION_USAGE => Some(3),
+        LEFT_COMMAND_USAGE => Some(4),
+        RIGHT_CONTROL_USAGE => Some(5),
+        RIGHT_SHIFT_USAGE => Some(6),
+        RIGHT_OPTION_USAGE => Some(7),
+        RIGHT_COMMAND_USAGE => Some(8),
+        _ => None,
+    }
+}
+
+/// The physical keys held right now, by HID keyboard-page usage, as the
+/// macOS raw HID tracker reads them. A bit per tracked usage keeps the
+/// snapshot `Copy` and cheap for the event tap.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PhysicalModifierKeys(u16);
+
+impl PhysicalModifierKeys {
+    const TRACKED_MASK: u16 = (1 << 9) - 1;
+
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits & Self::TRACKED_MASK)
+    }
+
+    #[cfg(test)]
+    pub fn from_usages(usages: impl IntoIterator<Item = u16>) -> Self {
+        let mut bits = 0;
+        for usage in usages {
+            if let Some(bit) = physical_key_bit(usage) {
+                bits |= 1 << bit;
+            }
+        }
+        Self(bits)
+    }
+
+    pub const fn is_held(self, usage: u16) -> bool {
+        match physical_key_bit(usage) {
+            Some(bit) => self.0 & (1 << bit) != 0,
+            None => false,
+        }
+    }
+}
+
+/// The CoreGraphics flags with the side bits macOS's HID keyboard filter
+/// invents removed.
+///
+/// A Caps Lock remapped to Control arrives as Right Control, so a Right
+/// Control shortcut would also start from Caps Lock. The raw HID tracker
+/// still sees the physical key: when Caps Lock is held and a modifier's
+/// side-specific bit is set without that side's physical key held, its side
+/// bit is cleared and the general flag kept, which matches as either side.
+/// A release, a side press the tracker already sees held, or an inactive
+/// tracker (`None`) leaves `flags` untouched. Two lags limit correctness: if
+/// Caps Lock's own flags event reaches the tap before the raw callback marks
+/// Caps Lock held, the flags pass unchanged and a Right Control shortcut still
+/// starts; if the callback for a real side key lags while Caps Lock is held,
+/// that one event can lose the side until the next event. Without a held Caps
+/// Lock nothing is dropped.
+pub fn normalized_modifier_flags(flags: u64, physical: Option<PhysicalModifierKeys>) -> u64 {
+    let Some(physical) = physical.filter(|keys| keys.is_held(CAPS_LOCK_USAGE)) else {
+        return flags;
+    };
+    const SIDES: [(u64, u16, u64); 8] = [
+        (LEFT_CONTROL_MASK, LEFT_CONTROL_USAGE, CONTROL_KEY_MASK),
+        (RIGHT_CONTROL_MASK, RIGHT_CONTROL_USAGE, CONTROL_KEY_MASK),
+        (LEFT_SHIFT_MASK, LEFT_SHIFT_USAGE, SHIFT_KEY_MASK),
+        (RIGHT_SHIFT_MASK, RIGHT_SHIFT_USAGE, SHIFT_KEY_MASK),
+        (LEFT_OPTION_MASK, LEFT_OPTION_USAGE, OPTION_KEY_MASK),
+        (RIGHT_OPTION_MASK, RIGHT_OPTION_USAGE, OPTION_KEY_MASK),
+        (LEFT_COMMAND_MASK, LEFT_COMMAND_USAGE, COMMAND_KEY_MASK),
+        (RIGHT_COMMAND_MASK, RIGHT_COMMAND_USAGE, COMMAND_KEY_MASK),
+    ];
+    SIDES.iter().fold(flags, |flags, &(side, usage, general)| {
+        if flags & side != 0 && !physical.is_held(usage) {
+            (flags & !side) | general
+        } else {
+            flags
+        }
+    })
+}
+
+pub fn hotkey_conflicts(
+    candidate: &HotkeyBinding,
+    others: impl IntoIterator<Item = HotkeyBinding>,
+) -> bool {
+    others
+        .into_iter()
+        .any(|binding| candidate.overlaps(&binding))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeHotkeys {
     pub dictation: RuntimeHotkey,
     pub paste_last: Option<RuntimeHotkey>,
-    pub paste_meeting: Option<RuntimeHotkey>,
     /// The capture shortcut, while captures are on (`cfg(hex_capture)`).
     pub capture: Option<RuntimeHotkey>,
-    /// Labs › Annotate 15 s replay shortcut (macOS 27+), while on and bound.
+    /// Labs › Annotate last 15 seconds shortcut (macOS 27+), while on and bound.
     pub capture_replay: Option<RuntimeHotkey>,
     /// Dictate without processing, while it is bound.
     pub raw_dictation: Option<RuntimeHotkey>,
-    /// Labs › Second dictation shortcut (macOS), while it is on and bound.
+    /// Labs › Transform typed text (Linux), while it is on and bound.
+    pub typed_text: Option<RuntimeHotkey>,
+    /// Labs › Second dictation shortcut, while it is on and bound.
     pub second_dictation: Option<RuntimeHotkey>,
+    /// Labs › Model switch shortcut, while it is on and bound to a saved
+    /// other model.
+    pub model_switch: Option<RuntimeHotkey>,
+    /// Labs › Meeting shortcut, while Meetings and the lab are on and bound.
+    pub meeting: Option<RuntimeHotkey>,
+    /// Labs › More dictation shortcuts (macOS), while the Lab is on and each
+    /// row is bound and shares no key.
+    pub extra_dictation: [Option<RuntimeHotkey>; MAX_EXTRA_DICTATION_SHORTCUTS],
+    /// Each extra row's activation mode, folded to one its binding can
+    /// trigger.
+    pub extra_dictation_modes: [ExtraDictationMode; MAX_EXTRA_DICTATION_SHORTCUTS],
     /// Toggle mode's cancel shortcut. Not among [`RuntimeHotkeys::all`]:
-    /// Hex takes it only while a toggled recording runs.
+    /// Hex takes it only while a toggled recording runs, and with
+    /// [`Self::cancel_any_mode`] while any recording runs.
     pub cancel: Option<RuntimeHotkey>,
+    /// Whether that cancel shortcut applies in every trigger mode (Labs ›
+    /// Cancel in any mode), not only in Toggle.
+    pub cancel_any_mode: bool,
 }
 
 impl RuntimeHotkeys {
+    /// The shortcuts [`Self::all`] lists by name, before the extra rows.
+    const NAMED: usize = 9;
+
     /// Every shortcut Hex matches, for suppression and chord evidence.
-    pub fn all(self) -> [Option<RuntimeHotkey>; 7] {
-        [
+    pub fn all(self) -> [Option<RuntimeHotkey>; Self::NAMED + MAX_EXTRA_DICTATION_SHORTCUTS] {
+        let named: [_; Self::NAMED] = [
             Some(self.dictation),
             self.paste_last,
-            self.paste_meeting,
             self.capture,
             self.capture_replay,
             self.raw_dictation,
+            self.typed_text,
             self.second_dictation,
-        ]
+            self.model_switch,
+            self.meeting,
+        ];
+        let mut all = [None; Self::NAMED + MAX_EXTRA_DICTATION_SHORTCUTS];
+        all[..named.len()].copy_from_slice(&named);
+        all[named.len()..].copy_from_slice(&self.extra_dictation);
+        all
+    }
+}
+
+impl AppSettings {
+    /// Whether a recording takes its cancel shortcut in every trigger mode
+    /// (Labs › Cancel in any mode): a held Hold capture, and a capture a
+    /// double-tap locked, discard it as a toggled one does.
+    pub fn cancel_in_any_mode(&self) -> bool {
+        crate::labs::Feature::CancelAnyMode.saved_on(self)
     }
 }
 
@@ -1131,13 +1362,217 @@ impl Default for RuntimeHotkeys {
         Self {
             dictation: HotkeyBinding::default().runtime(),
             paste_last: Some(HotkeyBinding::paste_last_default().runtime()),
-            paste_meeting: crate::DEVELOPER_FEATURES_ENABLED
-                .then(|| HotkeyBinding::paste_meeting_default().runtime()),
             capture: None,
             capture_replay: None,
             raw_dictation: None,
+            typed_text: None,
             second_dictation: None,
+            model_switch: None,
+            meeting: None,
+            extra_dictation: [None; MAX_EXTRA_DICTATION_SHORTCUTS],
+            extra_dictation_modes: [ExtraDictationMode::HoldOrDoubleTap;
+                MAX_EXTRA_DICTATION_SHORTCUTS],
             cancel: None,
+            cancel_any_mode: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps_lock_and(usages: impl IntoIterator<Item = u16>) -> PhysicalModifierKeys {
+        PhysicalModifierKeys::from_usages([CAPS_LOCK_USAGE].into_iter().chain(usages))
+    }
+
+    #[test]
+    fn a_binding_covers_only_its_own_modifiers_and_sides() {
+        let left = modifiers_from_flags(OPTION_KEY_MASK | LEFT_OPTION_MASK);
+        let right = modifiers_from_flags(OPTION_KEY_MASK | RIGHT_OPTION_MASK);
+        let both = modifiers_from_flags(OPTION_KEY_MASK | LEFT_OPTION_MASK | RIGHT_OPTION_MASK);
+        let either = HotkeyModifiers::option();
+        assert!(either.covers(left));
+        assert!(either.covers(right));
+        assert!(either.covers(both));
+        let right_binding = HotkeyModifiers {
+            option: Some(ModifierSide::Right),
+            ..Default::default()
+        };
+        assert!(right_binding.covers(right));
+        assert!(!right_binding.covers(left));
+        assert!(!right_binding.covers(both));
+        let both_binding = HotkeyModifiers {
+            option: Some(ModifierSide::Both),
+            ..Default::default()
+        };
+        assert!(both_binding.covers(left));
+        assert!(both_binding.covers(right));
+        assert!(both_binding.covers(both));
+        // A keyless chord's own keys may go down one at a time; another
+        // modifier is not covered.
+        let control_option = HotkeyModifiers::control_option();
+        assert!(control_option.covers(modifiers_from_flags(CONTROL_KEY_MASK | LEFT_CONTROL_MASK)));
+        assert!(!control_option.covers(modifiers_from_flags(COMMAND_KEY_MASK | LEFT_COMMAND_MASK)));
+    }
+
+    #[test]
+    fn a_remapped_caps_lock_loses_the_right_control_side() {
+        let remapped = normalized_modifier_flags(
+            CONTROL_KEY_MASK | RIGHT_CONTROL_MASK,
+            Some(caps_lock_and([])),
+        );
+        assert_eq!(remapped, CONTROL_KEY_MASK);
+        assert_eq!(
+            modifiers_from_flags(remapped).control,
+            Some(ModifierSide::Either)
+        );
+    }
+
+    #[test]
+    fn a_real_right_control_press_is_untouched() {
+        let flags = CONTROL_KEY_MASK | RIGHT_CONTROL_MASK;
+        assert_eq!(
+            normalized_modifier_flags(flags, Some(caps_lock_and([RIGHT_CONTROL_USAGE]))),
+            flags
+        );
+    }
+
+    #[test]
+    fn flags_are_untouched_without_caps_lock() {
+        let flags = CONTROL_KEY_MASK | RIGHT_CONTROL_MASK;
+        assert_eq!(
+            normalized_modifier_flags(
+                flags,
+                Some(PhysicalModifierKeys::from_usages([RIGHT_SHIFT_USAGE]))
+            ),
+            flags
+        );
+    }
+
+    #[test]
+    fn an_inactive_tracker_leaves_flags_untouched() {
+        let flags = CONTROL_KEY_MASK | RIGHT_CONTROL_MASK;
+        assert_eq!(normalized_modifier_flags(flags, None), flags);
+    }
+
+    #[test]
+    fn every_side_is_normalized_and_keeps_its_general_flag() {
+        let flags = OPTION_KEY_MASK
+            | RIGHT_OPTION_MASK
+            | COMMAND_KEY_MASK
+            | RIGHT_COMMAND_MASK
+            | SHIFT_KEY_MASK
+            | LEFT_SHIFT_MASK;
+        let normalized = normalized_modifier_flags(flags, Some(caps_lock_and([LEFT_SHIFT_USAGE])));
+        assert_eq!(
+            normalized,
+            OPTION_KEY_MASK | COMMAND_KEY_MASK | SHIFT_KEY_MASK | LEFT_SHIFT_MASK
+        );
+        let held = modifiers_from_flags(normalized);
+        assert_eq!(held.shift, Some(ModifierSide::Left));
+        assert_eq!(held.option, Some(ModifierSide::Either));
+        assert_eq!(held.command, Some(ModifierSide::Either));
+    }
+
+    #[test]
+    fn untracked_usages_are_ignored() {
+        let keys = PhysicalModifierKeys::from_usages([0x04, CAPS_LOCK_USAGE]);
+        assert!(keys.is_held(CAPS_LOCK_USAGE));
+        assert!(!keys.is_held(0x04));
+    }
+
+    /// The saved cancel shortcut takes effect in Toggle only, as it always
+    /// has, until Labs › Cancel in any mode turns it on for every trigger
+    /// mode (issue 3399).
+    #[test]
+    fn a_custom_cancel_shortcut_takes_effect_in_every_mode_only_with_its_lab() {
+        let custom = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey {
+                code: 105,
+                label: "F13".into(),
+            }),
+        };
+        for mode in crate::dictation::ShortcutMode::ALL {
+            let without = AppSettings {
+                shortcut_mode: mode,
+                cancel_hotkey: custom.clone(),
+                ..Default::default()
+            };
+            let with = AppSettings {
+                shortcut_mode: mode,
+                cancel_hotkey: custom.clone(),
+                labs: crate::app_settings::LabsSettings {
+                    cancel_any_mode: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let toggle = mode == crate::dictation::ShortcutMode::Toggle;
+            assert_eq!(
+                without.active_cancel_hotkey(),
+                toggle.then_some(&custom),
+                "{mode:?} without the lab"
+            );
+            assert_eq!(
+                with.active_cancel_hotkey(),
+                Some(&custom),
+                "{mode:?} with the lab"
+            );
+            assert_eq!(
+                without.runtime_hotkeys().cancel,
+                toggle.then(|| custom.runtime()),
+                "{mode:?} without the lab"
+            );
+            assert!(
+                !without.runtime_hotkeys().cancel_any_mode,
+                "{mode:?}: the lab is off"
+            );
+            assert_eq!(with.runtime_hotkeys().cancel, Some(custom.runtime()));
+            assert!(with.runtime_hotkeys().cancel_any_mode, "{mode:?}");
+        }
+    }
+
+    /// A custom cancel key and its lab survive save and load, and a load
+    /// with the lab off keeps the saved key for when it is turned back on.
+    #[test]
+    fn a_custom_cancel_key_and_its_lab_survive_save_and_load() {
+        let directory = std::env::temp_dir().join(format!(
+            "hex-cancel-any-mode-{}-{}",
+            std::process::id(),
+            SETTINGS_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let custom = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey {
+                code: 105,
+                label: "F13".into(),
+            }),
+        };
+
+        let mut settings = AppSettings {
+            shortcut_mode: crate::dictation::ShortcutMode::Hold,
+            cancel_hotkey: custom.clone(),
+            ..Default::default()
+        };
+        settings.labs.cancel_any_mode = true;
+        settings.write_to(&path).unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.cancel_hotkey, custom);
+        assert!(loaded.labs.cancel_any_mode);
+        assert_eq!(loaded.active_cancel_hotkey(), Some(&custom));
+
+        // Off, the key stays saved; only its effect waits for the lab.
+        settings.labs.cancel_any_mode = false;
+        settings.write_to(&path).unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.cancel_hotkey, custom);
+        assert!(!loaded.labs.cancel_any_mode);
+        assert_eq!(loaded.active_cancel_hotkey(), None);
+
+        let _ = fs::remove_dir_all(directory);
     }
 }
